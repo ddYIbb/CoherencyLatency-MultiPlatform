@@ -2782,12 +2782,21 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 std::uint64_t iterations, std::uint64_t runs, bool owned_mode,
                 bool thread_mode) {
     const int n = static_cast<int>(cpus.size());
-    std::vector<float> matrix(static_cast<std::size_t>(n) * n, 0.0f);
+    // -1.0f marks "not measured yet" so the two-pass minimum can tell a
+    // fresh cell from a real 0; the diagonal is restored to 0.0f at the end.
+    std::vector<float> matrix(static_cast<std::size_t>(n) * n, -1.0f);
     const int total_pairs = n * n - n;
-    g_shared.total.store(total_pairs, std::memory_order_relaxed);
+    // Two full passes over the pair order, per-cell minimum.  Run-to-run
+    // jumps come from machine-wide state drift (frequency, cluster idle
+    // states), not from per-round noise, so independent passes minutes apart
+    // sample that drift; the minimum keeps the peak-coherency semantics.
+    // Progress counts both passes and stays strictly increasing so the
+    // ArkUI poller keeps refreshing (it ignores non-increasing done).
+    const int pass_total = total_pairs * 2;
+    g_shared.total.store(pass_total, std::memory_order_relaxed);
     g_shared.done.store(0, std::memory_order_relaxed);
 
-    int done_pairs = 0;
+    int pass_pass = 0;
     bool aborted = false;
     // Whole-run FASTKit performance scene: last-resort, in-app way to keep
     // the prime cluster reachable without any touch interaction.
@@ -2859,6 +2868,7 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                          });
     }
     try {
+        for (int pass = 0; pass < 2 && !aborted; ++pass) {
         for (const std::pair<int, int>& pair_index : pair_order) {
             const int row = pair_index.first;
             const int column = pair_index.second;
@@ -3293,14 +3303,25 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
             const float value = (std::isnan(upper) || std::isnan(lower))
                                     ? std::numeric_limits<float>::quiet_NaN()
                                     : (upper + lower) / 2.0f;
-            matrix[static_cast<std::size_t>(row) * n + column] = upper;
-            matrix[static_cast<std::size_t>(column) * n + row] = lower;
-            done_pairs += 2;
+            const float prior_upper =
+                matrix[static_cast<std::size_t>(row) * n + column];
+            const float prior_lower =
+                matrix[static_cast<std::size_t>(column) * n + row];
+            matrix[static_cast<std::size_t>(row) * n + column] =
+                (prior_upper >= 0.0f && upper >= 0.0f && upper < prior_upper)
+                    ? upper
+                    : (prior_upper >= 0.0f ? prior_upper : upper);
+            matrix[static_cast<std::size_t>(column) * n + row] =
+                (prior_lower >= 0.0f && lower >= 0.0f && lower < prior_lower)
+                    ? lower
+                    : (prior_lower >= 0.0f ? prior_lower : lower);
+            pass_pass += 2;
 
             g_shared.row.store(row, std::memory_order_relaxed);
             g_shared.column.store(column, std::memory_order_relaxed);
             g_shared.latency.store(value, std::memory_order_relaxed);
-            g_shared.done.store(done_pairs, std::memory_order_release);
+            g_shared.done.store(pass_pass, std::memory_order_release);
+        }
         }
     } catch (const std::exception& error) {
         {
@@ -3470,6 +3491,12 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
         }
     }
 
+    // The diagonal is never measured; restore the neutral zero after the
+    // -1.0f "unmeasured" sentinel used to seed the two-pass minimum.
+    for (int i = 0; i < n; ++i) {
+        matrix[static_cast<std::size_t>(i) * n + i] = 0.0f;
+    }
+
     std::string csv = build_csv(matrix, cpus, thread_pairs, thread_mode);
     {
         std::lock_guard<std::mutex> lock(g_shared.mutex);
@@ -3545,7 +3572,7 @@ std::string architecture_name() {
 }
 
 napi_value GetVersion(napi_env env, napi_callback_info) {
-    return make_string(env, "1.3.0");
+    return make_string(env, "1.0");
 }
 
 // sysconf() in the OHOS sysroot has no _SC_LEVEL1_DCACHE_LINESIZE, so the
