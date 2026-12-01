@@ -10,7 +10,7 @@
 - 上游项目：<https://github.com/CXWorld/MicroBenchX>（tag v1.0.5，MIT，Copyright (c) 2021 CapFrameX）
 - 原文件：`source/MicroBenchX.Icl/CoherencyLatency.cpp`
 - 版本：`1.0`（Release v1.0.0；命令行 `--version` 与 APK 都显示 1.0）
-- 成品：命令行版 `CoherencyLatency-Android-v1.0.0.zip`（781,368 B，四个可执行文件）与
+- 成品：命令行版 `CoherencyLatency-Android-v1.0.0.zip`（四个可执行文件）与
   图形界面版 `CoherencyLatency-Android-UI-v1.0.0.apk`（545,943 B，versionCode 7，`app/` 目录构建）
 - 系统下限：**Android 4.1（API 16）**；32 位 ABI 按 API 16 编译，64 位 ABI 按 API 21 编译（bionic 的 64 位 ABI 从 21 起才有）
 
@@ -109,7 +109,7 @@ python build_cli.py          # 一次编完四个 ABI
 python make-android-zip.py
 ```
 
-会生成带 Unix 权限位（四个 ELF 为 0755、文档为 0644）的 `CoherencyLatency-Android-v1.0.0.zip`（781,368 B）。
+会生成带 Unix 权限位（四个 ELF 为 0755、文档为 0644）的 `CoherencyLatency-Android-v1.0.0.zip`。
 `build/SHA256SUMS` 由 `tools/gen_cli_sums.py` 生成；发布页另附覆盖全部资产的 `SHA256SUMS.txt`。
 
 ## 安装到设备
