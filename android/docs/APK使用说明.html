@@ -23,11 +23,11 @@
 </head>
 <body>
 <h1>CoherencyLatency Android 图形界面版 · 使用说明</h1>
-<p><strong>版本：</strong> 1.3.0（versionName <code>1.3.0</code>，versionCode 5，2026-11-25 第二次修订构建） <strong>安装包：</strong> <code>CoherencyLatency-Android-UI-v1.3.0.apk</code>（545,943 B / 533.1 KiB） <strong>适用系统：</strong> Android 4.1（API 16）及以上 <strong>架构：</strong> 同一个 APK 内含 arm64-v8a、armeabi-v7a、x86、x86_64 四个原生库，安装时自动选择 <strong>界面：</strong> 手机、平板、圆形手表、Android TV 共用一个 APK，自动适配 <strong>许可：</strong> MIT（基于 CapFrameX 的 MicroBenchX v1.0.5） <strong>本次修订：</strong> 结果矩阵改为与 Windows/macOS/鸿蒙一致的单元格背景热力填充（此前热力色误涂在文字上）；64 位库按 16 KB 页面对齐、移除可调试标记、触摸屏按钮一次点按即生效、跟随系统深色模式</p>
+<p><strong>版本：</strong> 1.0（versionName <code>1.0</code>，versionCode 7，Release v1.0.0） <strong>安装包：</strong> <code>CoherencyLatency-Android-UI-v1.0.0.apk</code>（545,943 B / 533.1 KiB） <strong>适用系统：</strong> Android 4.1（API 16）及以上 <strong>架构：</strong> 同一个 APK 内含 arm64-v8a、armeabi-v7a、x86、x86_64 四个原生库，安装时自动选择 <strong>界面：</strong> 手机、平板、圆形手表、Android TV 共用一个 APK，自动适配 <strong>许可：</strong> MIT（基于 CapFrameX 的 MicroBenchX v1.0.5） <strong>本次修订：</strong> 1.0 把整个矩阵改成<strong>完整跑两遍、逐格取较小值</strong>（每遍仍是 1,000,000 次 × 3 轮），全矩阵约 13 分钟； N/A 图例改为「N/A = 系统为省电暂停了该核心，无法绑定测量」并在有 N/A 时标注个数；版本号统一为 1.0（versionCode 7）</p>
 <p>---</p>
 <h2>1. 这是什么</h2>
 <p><code>CoherencyLatency</code> 测量一条缓存行在两个逻辑 CPU 之间来回传递需要多少纳秒。它来自 <a href="https://github.com/CXWorld/MicroBenchX">MicroBenchX v1.0.5</a> 的 <code>CoherencyLatency</code>，本 APK 是它的 Android 原生移植版， 测量核心用 C++ 写成（<code>libclbench.so</code>），外面套一层轻量 Java 界面：</p>
-<ul><li>参数固定为默认值（全部逻辑核心、1,000,000 次、3 轮、Bounce），点一下就开始；</li><li><strong>测量过程中实时显示进度和矩阵</strong>，不用等全部跑完；</li><li>随时可以停止，已测出的部分结果保留；</li><li>完成后自动保存 CSV，也可以点按钮<strong>手动导出</strong>到你选的位置；</li><li>某个核心对无法真正绑定时，矩阵和 CSV 显示 <strong>N/A</strong>，不会拿错 CPU 的数字冒充结果；</li><li>不联网、不申请任何权限、不需要 root、没有广告；</li><li>同一份 APK 在手机、平板、圆形手表和 Android TV 上都能用，不需要装不同版本；</li><li>系统要求低到 <strong>Android 4.1（API 16）</strong>，32 位 ARM、64 位 ARM、32 位 x86、64 位 x86 都有原生库。</li></ul>
+<ul><li>参数固定为默认值（全部逻辑核心、1,000,000 次、3 轮、Bounce），点一下就开始，界面不提供调节项；</li><li><strong>整个矩阵完整跑两遍，逐格取两遍中较小的读数</strong>，统计量仍是「每对最快的一次传递」；</li><li><strong>测量过程中实时显示进度和矩阵</strong>，不用等全部跑完；</li><li>随时可以停止，已测出的部分结果保留；</li><li>完成后自动保存 CSV，也可以点按钮<strong>手动导出</strong>到你选的位置；</li><li>某个核心对无法真正绑定时，矩阵和 CSV 显示 <strong>N/A</strong>，不会拿错 CPU 的数字冒充结果；</li><li>不联网、不申请任何权限、不需要 root、没有广告；</li><li>同一份 APK 在手机、平板、圆形手表和 Android TV 上都能用，不需要装不同版本；</li><li>系统要求低到 <strong>Android 4.1（API 16）</strong>，32 位 ARM、64 位 ARM、32 位 x86、64 位 x86 都有原生库。</li></ul>
 <p>界面长这样（手机模拟器截图）：</p>
 <p>!<a href="screenshots/apk-01-home.png">手机主界面</a></p>
 <p>---</p>
@@ -35,19 +35,20 @@
 <h3>2.1 手机 / 平板</h3>
 <p>任选一种方式把 APK 传到设备：</p>
 <ul><li>数据线：选「文件传输 / MTP」，把 APK 拷进「下载」目录；</li><li>网盘 / 微信文件传输助手 / 邮件附件：先存到设备，再从文件管理器打开；</li><li><code>adb install</code>（调试用）：</li></ul>
-<pre><code>adb install -r CoherencyLatency-Android-UI-v1.3.0.apk</code></pre>
+<pre><code>adb install -r CoherencyLatency-Android-UI-v1.0.0.apk</code></pre>
 <p>Android 4.1~7：设置 → 安全 → 允许「未知来源」（4.x 在「设置 → 安全 → 未知来源」）。</p>
 <p>Android 8 及以上：点开 APK 后系统会提示「为了安装此应用，请允许此来源」， 打开对应文件管理器/浏览器的开关，返回后继续安装即可。</p>
 <p>Android 4.1~4.4 上没有系统的「保存到…」文件选择器，<strong>导出 CSV…</strong> 按钮会直接把文件 存到应用私有目录并提示路径，取文件用数据线或 <code>adb pull</code>（见 6.5 节）。</p>
 <h3>2.2 Android TV / 电视盒子</h3>
 <p>电视通常没有文件管理器，推荐用 adb 安装：</p>
 <pre><code>adb connect 192.168.1.50:5555     # 电视开启「网络调试」后；USB 调试也可
-adb install -r CoherencyLatency-Android-UI-v1.3.0.apk</code></pre>
+adb install -r CoherencyLatency-Android-UI-v1.0.0.apk</code></pre>
 <p>装好后在电视的「应用」列表里会出现 <strong>CoherencyLatency</strong>（带 TV 横幅）。 部分品牌电视会限制第三方 APK，需要在开发者选项里允许「未知来源」或关闭安装校验。 电视没有触摸屏，全程用遥控器操作，见 3.4 节。</p>
 <h3>2.3 Wear OS 手表</h3>
 <p>手表用 adb 安装（先在手表开发者选项里开启「ADB 调试」，USB 或 Wi-Fi adb 均可）：</p>
-<pre><code>adb install -r CoherencyLatency-Android-UI-v1.3.0.apk</code></pre>
+<pre><code>adb install -r CoherencyLatency-Android-UI-v1.0.0.apk</code></pre>
 <p>APK 里已声明 <code>com.google.android.wearable.standalone = true</code>，可以独立运行。 部分手表系统对第三方 APK 有额外限制，装不上时请以实际系统提示为准。 圆形表盘的布局是按 454×454 圆形屏幕做的，见 3.3 节。</p>
+<p>手表的算力与散热都有限，跑完整的 1,000,000 次 × 3 轮双遍矩阵会非常久， 建议只在充电、亮屏、没有其他后台任务时测。</p>
 <h3>2.4 安装并打开</h3>
 <p>桌面出现蓝色矩阵图标 <strong>CoherencyLatency</strong>，点开即可。首次启动约 1 秒。</p>
 <blockquote><p>如果提示「应用未安装」或「签名不一致」：设备里可能装过另一份同包名 （<code>com.ddyibb.coherencylatency</code>）的测试包，先卸载旧的再装。 本 APK 使用 Android 调试证书签名，只用于本地测试分发，不上架应用商店。</p></blockquote>
@@ -60,7 +61,7 @@ adb install -r CoherencyLatency-Android-UI-v1.3.0.apk</code></pre>
 <tr><td>64 位 x86</td><td><code>x86_64</code>，x86 模拟器、Chromebook</td></tr>
 </tbody></table>
 <p>安装时系统按设备的 ABI 自动挑选对应原生库，用户不需要选。四个 ABI 打包在同一个 APK 里， 所以文件比只带 arm64 的包大一些，但没有额外权限、没有额外依赖。</p>
-<p>64 位原生库（<code>arm64-v8a</code>、<code>x86_64</code>）的 ELF LOAD 段按 <strong>16 KB 页面对齐</strong>（<code>p_align = 0x4000</code>）， 所以在 Android 15 及以后支持 16 KB 页面大小的设备上不会再出现「此应用不符合 16 KB 对齐要求」 的兼容性提示；32 位库保持 4 KB 对齐，以兼容老设备。APK 本身不再带 <code>debuggable</code> 标记， 安装时不会提示「可调试应用」。</p>
+<p>64 位原生库（<code>arm64-v8a</code>、<code>x86_64</code>）的 ELF LOAD 段按 <strong>16 KB 页面对齐</strong>（<code>p_align = 0x4000</code>）， 所以在 Android 15 及以后支持 16 KB 页面大小的设备上不会再出现「此应用不符合 16 KB 对齐要求」 的兼容性提示；32 位库保持 4 KB 对齐，以兼容老设备。APK 本身不带 <code>debuggable</code> 标记， 安装时不会提示「可调试应用」。</p>
 <p>Android 4.1 实测截图（480×800 模拟器，API 16）：</p>
 <p>!<a href="screenshots/apk-16-android41.png">Android 4.1 完成</a></p>
 <p>Android 4.1 上界面用的是系统自带的 Holo 主题（Android 5.0+ 自动换成 Material）， 功能、矩阵、CSV 与高版本完全一致。</p>
@@ -71,11 +72,11 @@ adb install -r CoherencyLatency-Android-UI-v1.3.0.apk</code></pre>
 <p>!<a href="screenshots/apk-01-home.png">手机主界面</a></p>
 <p>从上到下：</p>
 <table><thead><tr><th>区域</th><th>内容</th></tr></thead><tbody>
-<tr><td>设备信息</td><td>机型、逻辑核心数、缓存行大小、ABI。这些值由原生层读取，不是猜的。</td></tr>
-<tr><td>固定参数</td><td>全部逻辑核心 · 1,000,000 次 · 3 轮 · Bounce。这一版不提供调节项，打开即可测。</td></tr>
+<tr><td>设备信息</td><td>机型、逻辑核心数（有物理核数时也会列出）、同核超线程对数、缓存行大小、ABI。这些值由原生层读取，不是猜的。</td></tr>
+<tr><td>固定参数</td><td>全部逻辑核心 · 1,000,000 次 · 3 轮 · Bounce。这一版不提供调节项，打开即可测；整个矩阵跑两遍。</td></tr>
 <tr><td>开始测试 / 停止</td><td>开始后「停止」才可用；停止会保留已完成的部分结果。</td></tr>
-<tr><td>进度行</td><td>例如「测量中 4/12 · C1↔C0 33.7 ns · 用时 4.8 s」；绑核失败时显示「C1↔C0 N/A（绑核失败）」。</td></tr>
-<tr><td>结果矩阵</td><td>实时刷新，单位 ns/op；未测的格子显示 <code>·</code>，对角线显示 <code>x</code>，绑核失败显示 <code>N/A</code>。</td></tr>
+<tr><td>进度行</td><td>例如「测量中 4/12 · C1↔C0 33.7 ns · 用时 4.8 s」；绑核失败时该对显示「C1↔C0 N/A（无法绑核）」。总数是核心对数的 2 倍（两遍都计入）。</td></tr>
+<tr><td>结果矩阵</td><td>实时刷新，单位 ns/op；未测的格子显示 <code>·</code>，对角线显示 <code>x</code>，绑核失败显示 <code>N/A</code>。运行中标题是「实时原始值 · ns/op」，完成后变成「最终结果 · 双向独立 · ns/op」。</td></tr>
 <tr><td>导出 CSV…</td><td>手动选择保存位置（系统文件选择器）。</td></tr>
 </tbody></table>
 <h3>3.2 平板 / 大屏横屏（两栏）</h3>
@@ -111,22 +112,26 @@ adb install -r CoherencyLatency-Android-UI-v1.3.0.apk</code></pre>
 <blockquote><p>以上 TV/手表截图是在同一台手机模拟器上用调试参数切换形态后截的，分辨率和布局 与真实设备一致；真实电视的焦点样式、系统文件选择器外观可能略有不同。</p></blockquote>
 <p>---</p>
 <h2>4. 做一次测试</h2>
-<p>参数固定为默认值（全部逻辑核心 / 100 万次 / 3 轮 / Bounce），直接点 <strong>开始测试</strong> 即可。</p>
+<p>参数固定为默认值（全部逻辑核心 / 100 万次 / 3 轮 / Bounce），直接点 <strong>开始测试</strong> 即可。 1.0 起整个矩阵完整跑两遍、逐格取小，所以耗时约为单遍的 2 倍。</p>
 <p>运行中会看到实时进度和逐渐填满的矩阵：</p>
 <p>!<a href="screenshots/apk-02-running.png">运行中</a></p>
-<ul><li>4 核模拟器上 12 个核心对约 2.5~4 秒跑完（受系统负载影响）；核心越多耗时越长；</li><li>中途点 <strong>停止</strong>，已完成的格子会保留，标题变成「已停止 · 部分结果」；</li><li>跑完后标题变成「最终结果 · 双向独立 · ns/op」，并自动保存 CSV。</li></ul>
+<ul><li>4 核模拟器上 12 个核心对单遍约 2.5~4 秒跑完（受系统负载影响），双遍按 2 倍估算；核心越多耗时越长；</li><li>进度条的总数是核心对数的 2 倍，两遍都计入，所以第一遍结束时只是一半；</li><li>中途点 <strong>停止</strong>，已跑完的格子会保留，标题变成「已停止 · 部分结果」；</li><li>跑完后标题变成「最终结果 · 双向独立 · ns/op」，状态行显示「完成 · N 个核心对 · 用时 X s」，</li></ul>
+<p>  （有 N/A 时还会带上「M 个 N/A（无法绑核）」），并自动保存 CSV。</p>
 <p>!<a href="screenshots/apk-06-stopped.png">已停止</a></p>
 <p>!<a href="screenshots/apk-03-finished.png">完成</a></p>
 <p>在手表上，开始按钮就在首屏；在电视上，按遥控器「确定」即可开始。</p>
 <p>---</p>
 <h2>5. 结果怎么看</h2>
 <p>!<a href="screenshots/apk-03-finished.png">结果</a></p>
-<ul><li>单位是 <strong>ns/op</strong>：一次原子操作往返的延迟，<strong>越低越好</strong>；</li><li>矩阵是<strong>双向独立</strong>的：<code>C0</code> 行 <code>C1</code> 列是 C0→C1，<code>C1</code> 行 <code>C0</code> 列是 C1→C0，两个方向分别测量，数值可以不同；</li><li>对角线是 <code>x</code>（自己到自己没有意义），没测的格子是 <code>·</code>；</li><li><code>N/A</code> 表示这个核心对<strong>绑核失败</strong>：至少一个线程没有真正待在请求的 CPU 上，数值不可用；</li></ul>
-<p>  它不是 0，也不是「延迟特别高」；</p>
+<ul><li>单位是 <strong>ns/op</strong>：一次原子操作往返的延迟，<strong>越低越好</strong>；</li><li>矩阵是<strong>双向独立</strong>的：<code>C0</code> 行 <code>C1</code> 列是 C0→C1，<code>C1</code> 行 <code>C0</code> 列是 C1→C0，两个方向分别测量，数值可以不同；</li><li>对角线是 <code>x</code>（自己到自己没有意义），没测的格子是 <code>·</code>；</li><li><code>N/A</code> 表示这个核心对<strong>没能绑定成功</strong>，数值不可用；它不是 0，也不是「延迟特别高」；</li><li>每个核心对的统计量是<strong>最快的一次传递</strong>（峰值基准）；1.0 的双遍是「两遍各自的最快值中取更快的那一个」，</li></ul>
+<p>  不是把两遍做平均；</p>
 <ul><li>同一颗 SoC 上，Bounce 通常在几十纳秒；Owned 因为要跨两次缓存行，数值一般更高。</li></ul>
-<p>绑核失败时的矩阵长这样（这里把 CPU3 置为离线制造失败，C3 行列全部是 <code>N/A</code>，其余核心对照常出数）：</p>
+<p><strong>N/A 的图例写法：</strong> 矩阵下方那行说明文字在 1.0 里是 「<strong>N/A = 系统为省电暂停了该核心，无法绑定测量</strong>」；只要本次结果里有 N/A， 它还会带上个数，例如「N/A = 系统为省电暂停了该核心，无法绑定测量（共 14 个）」。 没有 N/A 时这行说明不显示。</p>
+<p>最常见的原因是<strong>厂商省电策略把核心暂停了</strong>：这些核心不在线，<code>sched_setaffinity</code> 直接返回 <code>EINVAL</code>， 程序无法绑定也无法测量。实测（小米 Pad 6 Pro，SM8475 / HyperOS，8 核）：cpu5 与 cpu6 被系统暂停， 56 个核心对里有 14 对（25%）显示 <code>N/A</code>，其余 42 对正常出数。这是系统省电策略，不是程序缺陷； 程序也不会用「先喂线程把簇顶起来」之类的办法绕过它，因为那样测到的核心与请求的核心不一致。</p>
+<p>绑核失败时的矩阵长这样（在模拟器上把 CPU3 置为离线制造失败，C3 行列全部是 <code>N/A</code>，其余核心对照常出数）：</p>
 <p>!<a href="screenshots/apk-15-na.png">绑核失败显示 N/A</a></p>
-<p><strong>注意这不是「物理核心 i ↔ 物理核心 j」的精确延迟。</strong> Android 的 <code>sched_setaffinity</code> 可能被 cpuset、离线核心或厂商调度器拒绝。本次构建会检查实际 CPU，无法保持绑定的核心对在矩阵和 CSV 里写 <code>N/A</code>，其余核心对照常完成。 即使绑定成功，矩阵下标仍是<strong>逻辑槽位</strong>，适合横向对比同一台设备上的变化 （例如大小核差异、降频前后），不适合拿两个型号的设备直接比绝对值。</p>
+<p><strong>注意这不是「物理核心 i ↔ 物理核心 j」的精确延迟。</strong> Android 的 <code>sched_setaffinity</code> 可能被 cpuset、离线核心或厂商调度器拒绝。本版本会检查实际 CPU，无法保持绑定的核心对在矩阵和 CSV 里写 <code>N/A</code>，其余核心对照常完成。 即使绑定成功，矩阵下标仍是<strong>逻辑槽位</strong>，适合横向对比同一台设备上的变化 （例如大小核差异、降频前后），不适合拿两个型号的设备直接比绝对值。</p>
+<p><strong>1.0 的数值会比单遍版本略低。</strong> 逐格取小必然压低读数：中位数约 −1.9%、均值约 −4.9%。 这是刻意的稳定性处理（逐格相对离散度中位数由约 7.0% 降到约 3.9%），不代表机器变慢； 与 0.4 Beta 及更早版本的数据不完全可比，对比请用同一版本。</p>
 <p>---</p>
 <h2>6. 保存与导出 CSV</h2>
 <h3>6.1 自动保存</h3>
@@ -155,24 +160,30 @@ Core 3;34.1536;31.998;30.775;x</code></pre>
 <p>界面底部会显示这个完整路径。取回电脑用 adb（不需要 root）：</p>
 <pre><code>adb shell run-as com.ddyibb.coherencylatency cat files/results/core_latencies_20261121_091632.csv &gt; core_latencies.csv</code></pre>
 <p>或者先 <code>adb shell run-as com.ddyibb.coherencylatency ls files/results</code> 看有哪些文件。 在 4.x 上点 <strong>导出 CSV…</strong> 只是再存一份到同一目录并提示路径，不会弹文件选择器。</p>
+<p>---</p>
 <h2>7. 默认参数与耗时</h2>
-<p>这一版固定使用默认参数：</p>
+<p>这一版固定使用默认参数，界面不提供修改入口：</p>
 <table><thead><tr><th>参数</th><th>固定值</th></tr></thead><tbody>
 <tr><td>核心数</td><td>全部逻辑核心（设备报告多少就用多少）</td></tr>
 <tr><td>迭代次数</td><td>每个线程每轮 1,000,000 次原子操作</td></tr>
-<tr><td>采样轮数</td><td>3 轮，最终取最快的一轮</td></tr>
+<tr><td>采样轮数</td><td>3 轮</td></tr>
+<tr><td>遍数</td><td>整个矩阵完整跑两遍，逐格取两遍中较小的读数</td></tr>
 <tr><td>模式</td><td>Bounce 争用（两个线程抢同一条缓存行）</td></tr>
 </tbody></table>
-<p>核心数是 <code>n</code> 时共有 <code>n × (n-1)</code> 个有序核心对：4 核 12 对（模拟器约 2.5~4 秒）， 8 核 56 对，12 核 132 对。核心越多耗时越长，手机发热或后台任务多时也会变慢。 需要中途结束就点 <strong>停止</strong>，已完成的格子会保留。 若某个核心当前离线（热插拔）或被系统 cpuset 排除，涉及它的核心对会显示 <code>N/A</code>， 其余核心对仍会跑完。</p>
+<p>核心数是 <code>n</code> 时共有 <code>n × (n-1)</code> 个有序核心对：4 核 12 对（模拟器单遍约 2.5~4 秒，双遍约 2 倍）， 8 核 56 对，12 核 132 对。核心越多耗时越长，手机发热或后台任务多时也会变慢。</p>
+<p>耗时口径：32 线程 992 格、1,000,000 次 × 3 轮的采样量下，单遍全矩阵约 6.6 分钟，<strong>双遍约 13.2 分钟</strong>。 这是图形界面版、本 APK 与鸿蒙版的同一口径。8 核 56 对的手机远小于 992 格，会明显更快； 手表这类低功耗设备则会慢很多。</p>
+<p>需要中途结束就点 <strong>停止</strong>，已跑完的格子会保留（停止后标题显示「已停止 · 部分结果」）。 若某个核心被厂商省电策略暂停、当前离线（热插拔）或被系统 cpuset 排除，涉及它的核心对会显示 <code>N/A</code>， 其余核心对仍会跑完。</p>
 <p>---</p>
 <h2>8. 常见问题</h2>
-<p><strong>Q：为什么没有核心数、迭代次数等选项？</strong> A：这一版固定使用默认参数（全部逻辑核心、100 万次、3 轮、Bounce），打开点开始即可，避免误调参数。</p>
-<p><strong>Q：数值每次都不一样。</strong> A：正常。设备有温控、后台任务、大小核迁移，同一台机器相邻两次差几纳秒很常见。 想对比就固定参数、连续测 3 次取中位数。</p>
-<p><strong>Q：为什么有格子是 N/A？</strong> A：这个核心对没有真正绑定成功。常见原因有：某个 CPU 正处于离线/热插拔状态、系统 cpuset 把应用限制在部分核心、厂商调度器拒绝或忽略了 <code>sched_setaffinity</code>、模拟器的 CPU 配置不完整。<code>N/A</code> 表示<strong>该对数值不可用</strong>，不是延迟高，也不是 0。其余核心对仍会 正常完成；在设备空闲、屏幕点亮、性能模式下重测，或换一台没有核限制的设备再试。 如果所有格子都是 <code>N/A</code>，说明当前进程拿不到任何一个请求的核心，通常是系统级限制。</p>
+<p><strong>Q：为什么没有核心数、迭代次数等选项？</strong> A：这一版固定使用默认参数（全部逻辑核心、100 万次、3 轮、Bounce、双遍），打开点开始即可，避免误调参数。 需要自己调 <code>--iterations</code> / <code>--runs</code> / <code>--cpus</code> 时请用命令行版。</p>
+<p><strong>Q：整个测试要跑多久？</strong> A：32 线程 992 格、1,000,000 次 × 3 轮的双遍全矩阵约 13 分钟（单遍约 6.6 分钟）。核心少则耗时按格数下降， 手表等低功耗设备会明显更久。中途可以随时点「停止」，已测的格子保留。</p>
+<p><strong>Q：数值每次都不一样。</strong> A：正常。设备有温控、后台任务、大小核迁移，同一台机器相邻两次差几纳秒很常见。 1.0 的双遍取小正是为了压低这种逐格离散度（中位数约 7.0% → 约 3.9%）。 想对比就固定参数、连续测 3 次取中位数。</p>
+<p><strong>Q：为什么 1.0 的数值比以前的版本低？</strong> A：因为整张矩阵跑两遍、逐格取较小值。读数整体略降（中位数约 −1.9%、均值约 −4.9%）， 这是刻意的稳定性处理，不代表机器变慢；与 0.4 Beta 及更早版本的数据不完全可比。</p>
+<p><strong>Q：为什么有格子是 N/A？</strong> A：这个核心对没有真正绑定成功。最常见的是厂商省电策略（如 <code>core_ctl</code>）把部分核心暂停了， 这些核心不在线，<code>sched_setaffinity</code> 返回 <code>EINVAL</code>；此外还有 CPU 离线/热插拔、系统 cpuset 把应用限制在部分核心、厂商调度器拒绝或忽略绑定、模拟器 CPU 配置不完整。 图例写的就是「N/A = 系统为省电暂停了该核心，无法绑定测量」。<code>N/A</code> 表示<strong>该对数值不可用</strong>， 不是延迟高，也不是 0。其余核心对仍会正常完成；在设备空闲、屏幕点亮、性能模式下重测会好一些。 如果所有格子都是 <code>N/A</code>，说明当前进程拿不到任何一个请求的核心，通常是系统级限制。</p>
 <p><strong>Q：Bounce 和 Owned 差多少？</strong> A：Owned 一般明显更高，因为它有两次跨缓存行访问；具体倍数取决于 SoC 和缓存层级。 这一版 APK 固定 Bounce，不提供 Owned 切换。</p>
-<p><strong>Q：按钮点一下没反应，要点两下？</strong> A：1.2.0 之前的构建在触摸屏上会这样：第一次点按只把焦点移到按钮上。1.2.0 已修复， 单击即生效；如果你还在旧版本，请重新安装当前 APK。</p>
-<p><strong>Q：测试中途失败，矩阵只出了一部分？</strong> A：1.2.0 起单对超时或绑核失败只会把该对标记为 <code>N/A</code>，其余核心对继续跑完，不再整张矩阵作废。 若大量出现，先让设备空闲、亮屏、切性能模式再测。</p>
-<p><strong>Q：测到一半能停吗？</strong> A：可以。点「停止」后线程会退出，已完成的格子保留，标题显示「已停止 · 部分结果」。</p>
+<p><strong>Q：按钮点一下没反应，要点两下？</strong> A：v1.0.0 上按钮单次点按即生效。如果遇到需要点两次的情况，通常是对焦点的处理差异或系统输入延迟， 可以重装确认装的是 v1.0.0；电视/手表上用方向键把焦点移到按钮再按「确定」最稳妥。</p>
+<p><strong>Q：测试中途失败，矩阵只出了一部分？</strong> A：单对超时或绑核失败只会把该对标记为 <code>N/A</code>，其余核心对继续跑完，不会整张矩阵作废。 若大量出现，先让设备空闲、亮屏、切性能模式再测。</p>
+<p><strong>Q：测到一半能停吗？</strong> A：可以。点「停止」后线程会退出，已跑完的格子保留，标题显示「已停止 · 部分结果」。 双遍过程中任何时候都能停，第一遍的中间结果同样会保留。</p>
 <p><strong>Q：点导出没反应 / 保存失败。</strong> A：确认在系统文件选择器里选了目录并点了 SAVE；某些定制系统会二次确认。若仍失败， 用界面上的自动保存路径通过数据线取文件。</p>
 <p><strong>Q：安装被 Play Protect 拦截。</strong> A：这是调试签名的自编译应用，选择「仍要安装」即可；不放心可以自己从源码构建。</p>
 <p><strong>Q：需要 root 吗？需要联网吗？</strong> A：都不需要。APK 没有申请任何权限（包括网络权限）。</p>
@@ -183,7 +194,7 @@ Core 3;34.1536;31.998;30.775;x</code></pre>
 <p><strong>Q：手表/电视怎么安装？</strong> A：两者都推荐 <code>adb install</code>，见 2.2 / 2.3 节。电视需要在开发者选项允许未知来源， 手表需要开启 ADB 调试。</p>
 <p><strong>Q：为什么手表预览图四角是黑的？</strong> A：那是圆形遮罩预览图，黑色部分不在真实屏幕内；真机是完整圆形表盘。</p>
 <p><strong>Q：这个 APK 支持横屏吗？</strong> A：支持。手机/平板旋转后按新宽度重新布局；平板横屏会自动切成左右两栏。</p>
-<p><strong>Q：和命令行版有什么区别？</strong> A：测量核心、参数含义、CSV 格式完全相同；APK 只是多了一层图形界面和实时显示。 命令行版（Termux/adb）仍在 <code>03-Android-arm64-armv7-x86-x86_64</code> 文件夹里，适合脚本化批量跑。</p>
+<p><strong>Q：和命令行版有什么区别？</strong> A：测量核心、参数含义、CSV 格式完全相同；APK 只是多了一层图形界面和实时显示， 参数固定不可调、同样跑两遍。命令行版（Termux/adb）适合脚本化批量跑， 参数与采样量自由，见随包发布的《Android 命令行版使用手册》。</p>
 <p>---</p>
 <h2>9. 资源占用</h2>
 <p>以模拟器（4 核 / 100 万 / 3 轮 / Bounce）跑完后的 <code>dumpsys meminfo</code> 为例：</p>
@@ -193,20 +204,21 @@ Core 3;34.1536;31.998;30.775;x</code></pre>
 <tr><td>总 PSS</td><td>42,609 KB（约 41.6 MiB / 42.6 MB）</td></tr>
 <tr><td>总 RSS</td><td>127,388 KB（约 124.4 MiB）</td></tr>
 </tbody></table>
-<p>测量线程只在测试期间存在，跑完即回收；矩阵是 O(n²) 的浮点数组，4 核只有 16 个 float。 CSV 单文件约 150~200 字节（4 核）。上述数值会随系统版本、厂商定制和屏幕分辨率变化。</p>
+<p>测量线程只在测试期间存在，跑完即回收；矩阵是 O(n²) 的浮点数组，4 核只有 16 个 float， 双遍只多保留一份 n×n 的最小值，内存不随遍数增长。CSV 单文件约 150~200 字节（4 核）。 上述数值会随系统版本、厂商定制和屏幕分辨率变化。</p>
 <p>---</p>
 <h2>10. 校验、源码与构建</h2>
 <p>APK SHA-256：</p>
-<pre><code>1dc1c071e0f1b98cb58675103786a5c0c6cc3a7d2180e5b5b00e62ac80846e03</code></pre>
+<pre><code>39f1c85ef2e0a2f0d848f7485d40058da9021b98d6d8a0b5ad951b224c232720</code></pre>
 <p>设备上可用 Termux 校验：</p>
-<pre><code>sha256sum CoherencyLatency-Android-UI-v1.3.0.apk</code></pre>
+<pre><code>sha256sum CoherencyLatency-Android-UI-v1.0.0.apk</code></pre>
+<p>发布页另附 <code>SHA256SUMS.txt</code>，覆盖包括本 APK 在内的全部资产。</p>
 <p>源码在 <code>Android-移植/app/</code>：</p>
 <pre><code>app/
 ├── AndroidManifest.xml
 ├── build_apk.py              一键构建（无需 Gradle）
 ├── java/.../MainActivity.java 界面、响应式布局与固定参数
 ├── java/.../NativeBench.java  JNI 声明
-├── jni/clbench_jni.cpp       测量核心（bounce/owned、线程复用、O(n²) 矩阵）
+├── jni/clbench_jni.cpp       测量核心（bounce/owned、线程复用、O(n²) 矩阵、双遍取小）
 ├── res/                      图标、TV 横幅与字符串
 └── tools/                    图标生成、圆形预览图、文档截图整理</code></pre>
 <p>构建环境：NDK r21e（<code>D:/ndk21/android-ndk-r21e</code>，能出 API 16 的 32 位库）、Android SDK build-tools 31.0.0、platforms/android-31、JDK 17。 在 <code>Android-移植/app</code> 目录执行：</p>
@@ -217,6 +229,6 @@ Core 3;34.1536;31.998;30.775;x</code></pre>
 <p>桌面长按图标 → 应用信息 → 卸载；或 设置 → 应用 → CoherencyLatency → 卸载。 应用私有目录里的历史 CSV 会一并删除，需要保留的先导出。</p>
 <p>---</p>
 <h2>12. 版本与许可</h2>
-<ul><li>版本：1.3.0（versionCode 5，对应 MicroBenchX v1.0.5 的算法与输出格式）</li><li>系统支持：Android 4.1（API 16）及以上</li><li>架构：arm64-v8a / armeabi-v7a / x86 / x86_64 四合一</li><li>界面适配：手机 / 平板 / 圆形手表 / Android TV</li><li>结果标记：绑核失败的核心对显示 N/A（CSV 同）</li><li>上游：&lt;https://github.com/CXWorld/MicroBenchX&gt;（MIT，Copyright (c) 2021 CapFrameX）</li><li>本移植版同样使用 MIT 许可，详见文件夹内的 <code>LICENSE</code>。</li></ul>
+<ul><li>版本：1.0（versionName <code>1.0</code>，versionCode 7；对应 MicroBenchX v1.0.5 的算法与输出格式）</li><li>测量口径：固定 1,000,000 次 × 3 轮，整个矩阵完整跑两遍、逐格取较小值；全矩阵约 13 分钟（992 格口径）</li><li>系统支持：Android 4.1（API 16）及以上</li><li>架构：arm64-v8a / armeabi-v7a / x86 / x86_64 四合一</li><li>界面适配：手机 / 平板 / 圆形手表 / Android TV</li><li>结果标记：绑核失败的核心对显示 N/A（CSV 同），图例「N/A = 系统为省电暂停了该核心，无法绑定测量」</li><li>上游：&lt;https://github.com/CXWorld/MicroBenchX&gt;（MIT，Copyright (c) 2021 CapFrameX）</li><li>发布页：&lt;https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0&gt;</li><li>本移植版同样使用 MIT 许可，详见文件夹内的 <code>LICENSE</code>。</li></ul>
 </body>
 </html>
