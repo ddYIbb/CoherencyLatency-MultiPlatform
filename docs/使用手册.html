@@ -31,7 +31,7 @@
 ├── 使用手册.md / .html / .pdf
 ├── LICENSE
 └── SHA256SUMS</code></pre>
-<p>发布用的 zip 为 445,055 字节，解压后得到上面的文件夹；每个 zip 内都带 <code>SHA256SUMS</code>。</p>
+<p>解压发布用 zip 得到上面的文件夹；每个 zip 内都带 <code>SHA256SUMS</code>，压缩包本身的大小与 SHA-256 见发布页的 <code>SHA256SUMS.txt</code>。</p>
 <p>主程序是自包含的 Universal 2 可执行文件（Intel x86_64 + Apple Silicon arm64），只依赖 macOS 自带的 <code>/usr/lib/libSystem.B.dylib</code>，不需要安装 Homebrew、CMake 或其他运行库。</p>
 <h2>2. 首次运行</h2>
 <h3>2.1 放到本地目录</h3>
@@ -135,7 +135,7 @@ xattr -dr com.apple.quarantine .</code></pre>
 <p>ARM 平台的计时分辨率护栏会在本地定时器每跳超过 10 ns 时跳过方向聚合、只保留窗口内的实测值（见第 7 节）。该格子仍然是有效实测值，不会写成 <code>N/A</code>。</p>
 <h3>想确认文件没有损坏</h3>
 <pre><code>shasum -a 256 CoherencyLatency</code></pre>
-<p>把输出与同目录 <code>SHA256SUMS</code> 中的值比较。主程序（Universal 2 单文件）为 157,520 字节，解压后的文件夹来自 445,055 字节的 zip；如果大小明显不符，说明下载或解压不完整。发布页另附 <code>SHA256SUMS.txt</code>。</p>
+<p>把输出与同目录 <code>SHA256SUMS</code> 中的值比较。主程序（Universal 2 单文件）为 157,520 字节，如果主程序大小明显不符，说明下载或解压不完整。发布页另附 <code>SHA256SUMS.txt</code>。</p>
 <h2>10. 卸载</h2>
 <p>直接删除整个文件夹即可。程序不会写入系统目录，也不会安装后台服务；CSV 文件默认写在当前运行目录。</p>
 <h2>11. 源码与构建</h2>
