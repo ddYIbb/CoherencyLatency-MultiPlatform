@@ -11,6 +11,30 @@
     {
       "name": "EntryAbility_label",
       "value": "核间延迟"
+    },
+    {
+      "name": "about_license_title",
+      "value": "开源许可"
+    },
+    {
+      "name": "about_license_body",
+      "value": "MIT License\n\nCopyright (c) 2021 CapFrameX\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE."
+    },
+    {
+      "name": "about_privacy_title",
+      "value": "隐私说明"
+    },
+    {
+      "name": "about_privacy_body",
+      "value": "本应用不联网、不收集、不存储、不传输任何用户数据，也不申请任何权限。测试结果（CSV）仅在你点击「另存一份」时写入你选择的位置。本说明无需用户同意即可使用本应用。"
+    },
+    {
+      "name": "about_about_title",
+      "value": "关于"
+    },
+    {
+      "name": "about_about_body",
+      "value": "CoherencyLatency（核间延迟）测量一条缓存行在两个逻辑线程之间往返一次所需的纳秒数，输出 N×N 线程对矩阵与 CSV。本应用是基于 CapFrameX 的 MicroBenchX（MIT 许可）的非官方移植，与 CapFrameX / CXWorld 无隶属或背书关系。"
     }
   ]
 }
