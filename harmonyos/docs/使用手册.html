@@ -33,7 +33,7 @@
 <ul><li>设备已开启开发者模式与 USB 调试。</li><li>电脑已安装 hdc（DevEco Studio 自带，或 HarmonyOS SDK 的 toolchains 目录）。</li></ul>
 <h3>2.2 先签名，再安装</h3>
 <p>本包不包含已签名 HAP。先按同目录《自行签名说明》完成签名，再执行：</p>
-<p>~~~bash hdc install -r CoherencyLatency-HarmonyOS-1.0-signed.hap ~~~</p>
+<p>~~~bash hdc install -r CoherencyLatency-HarmonyOS-1.0.0-signed.hap ~~~</p>
 <blockquote><p><strong>签名说明</strong>：本包只提供<strong>未签名 HAP</strong>，不能直接安装。请先按同目录《自行签名说明》用 DevEco Studio 自动签名，或用自己的证书 + Profile 签名；调试签名会绑定设备 UDID，换设备要重新生成 Profile。发布包、源码与《自行签名说明》也可在<a href="https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0">发布页</a>获取。</p></blockquote>
 <h3>2.3 启动</h3>
 <p>安装后桌面出现「核间延迟」图标，点击即可。也可以用命令启动：</p>
@@ -85,8 +85,8 @@
 <ul><li>桌面长按「核间延迟」图标 → 卸载。</li><li>或命令行：</li></ul>
 <p>~~~bash hdc uninstall com.example.coherencylatency ~~~</p>
 <h2>10. 版本与校验</h2>
-<ul><li>版本：1.0（versionCode 1000301）</li><li>安装包：CoherencyLatency-HarmonyOS-1.0-unsigned.hap（未签名，需自行签名）</li><li>发布页：https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0</li><li>校验：见同目录 SHA256SUMS.txt</li></ul>
-<p>~~~bash sha256sum -c SHA256SUMS.txt ~~~</p>
+<ul><li>版本：1.0（versionCode 1000301）</li><li>安装包：CoherencyLatency-HarmonyOS-1.0.0-unsigned.hap（未签名，需自行签名）</li><li>发布页：https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0</li><li>校验：见同目录 SHA256SUMS</li></ul>
+<p>~~~bash sha256sum -c SHA256SUMS ~~~</p>
 <h2>11. 界面截图</h2>
 <table><thead><tr><th>主界面（就绪，浅色）</th><th>测试结果（本机 9×9 示例，浅色）</th></tr></thead><tbody>
 <tr><td>!<a href="screenshots/主界面.jpg">主界面</a></td><td>!<a href="screenshots/测试结果.jpg">测试结果</a></td></tr>
