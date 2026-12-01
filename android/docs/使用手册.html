@@ -23,8 +23,8 @@
 </head>
 <body>
 <h1>CoherencyLatency Android 使用手册</h1>
-<p><strong>版本：</strong> 1.0（对应 MicroBenchX 1.0.5）   <strong>适用平台：</strong> Android 4.1（API 16）及以上，arm64-v8a / armeabi-v7a / x86 / x86_64 四种 ABI。   <strong>运行方式：</strong> 命令行程序（Termux 或 adb shell），没有图形界面，也不是 APK。</p>
-<blockquote><p><strong>重要限制</strong>：Android 的 <code>sched_setaffinity</code> 只是“请求”。big.LITTLE 调度器、cgroup 和厂商内核都可能覆盖掩码。 程序会<strong>校验</strong>绑定结果：每个线程在开始前用 <code>sched_getaffinity</code> 确认掩码、用 <code>sched_getcpu()</code> 确认自己真的落在目标 CPU 上， 每轮测量前后再复核一次。任何一个线程没绑住，这个核心对（含转置格）就写 <code>N/A</code>，不会拿错核上的数字冒充结果。 即使校验通过，矩阵里的 <code>i</code>/<code>j</code> 也只是逻辑槽位，不等于物理核心编号。</p></blockquote>
+<p><strong>版本：</strong> 1.0（Release v1.0.0，对应 MicroBenchX 1.0.5）   <strong>适用平台：</strong> Android 4.1（API 16）及以上，arm64-v8a / armeabi-v7a / x86 / x86_64 四种 ABI。   <strong>运行方式：</strong> 命令行程序（Termux 或 adb shell），没有图形界面，也不是 APK。</p>
+<blockquote><p><strong>重要限制</strong>：Android 的 <code>sched_setaffinity</code> 只是“请求”。big.LITTLE 调度器、cgroup 和厂商内核都可能覆盖掩码。 程序会<strong>校验</strong>绑定结果：每个线程在开始前用 <code>sched_getaffinity</code> 确认掩码、用 <code>sched_getcpu()</code> 确认自己真的落在目标 CPU 上， 每轮测量前后再复核一次。任何一个线程没绑住，这个核心对（含转置格）就写 <code>N/A</code>，不会拿错核上的数字冒充结果。 即使校验通过，矩阵里的 <code>i</code>/<code>j</code> 也只是逻辑槽位，不等于物理核心编号。 1.0 起整个矩阵会完整跑两遍、逐格取两遍中较小的读数，耗时约为单遍的 2 倍（见 3.4、5.1 和第 7 节）。</p></blockquote>
 <h2>1. 文件说明</h2>
 <pre><code>CoherencyLatency-Android-v1.0.0/
 ├── CoherencyLatency-arm64-v8a      主流手机（64 位 ARM），推荐
@@ -33,8 +33,9 @@
 ├── CoherencyLatency-x86_64         64 位 x86 模拟器 / Chromebook
 ├── SHA256SUMS
 ├── README.md
+├── 使用手册.md / .html / .pdf
 └── LICENSE</code></pre>
-<p>四个文件都是独立可执行程序，只依赖 Android 自带的 <code>libc.so</code>、<code>libm.so</code>、<code>libdl.so</code>， C++ 运行库已静态链接进去，不需要 root，不需要安装任何依赖。</p>
+<p>下载 zip 后解压得到上面的文件夹（压缩包大小与 SHA-256 见发布页的 <code>SHA256SUMS.txt</code>）。四个可执行文件依次是 289,112 / 161,524 / 304,900 / 322,080 字节，都是独立程序，只依赖 Android 自带的 <code>libc.so</code>、<code>libm.so</code>、<code>libdl.so</code>，C++ 运行库已静态链接进去，不需要 root，不需要安装任何依赖。</p>
 <h2>2. 怎么选版本</h2>
 <p>在手机上装个终端（Termux），或连上电脑用 adb，先看 ABI：</p>
 <pre><code>getprop ro.product.cpu.abi</code></pre>
@@ -55,13 +56,14 @@
 mv CoherencyLatency-arm64-v8a ~/bin/cl
 chmod +x ~/bin/cl
 ~/bin/cl --list</code></pre>
-<p>看到 CPU 信息和 <code>Runtime: Android ARM64 (aarch64), native</code> 就说明能跑。</p>
+<p>看到 CPU 信息和 <code>Runtime: Android ARM64 (aarch64), native</code> 就说明能跑。 <code>--list</code> 不运行测试，也不会生成 CSV。</p>
 <h3>3.3 快速测试</h3>
 <pre><code>~/bin/cl --yes --cpus 2 --iterations 100000 --runs 2</code></pre>
-<p>只测 2 个逻辑槽位，手机上一两秒就能出结果，适合先确认可用。</p>
+<p>只测 2 个逻辑槽位，手机上一两秒就能出结果，适合先确认可用。 这条命令同样按 1.0 的双遍机制执行：整套流程跑两遍，每个格子取两遍中较小的值。</p>
 <h3>3.4 完整矩阵</h3>
 <pre><code>~/bin/cl --yes --cpus 4 --iterations 200000 --runs 3</code></pre>
-<p>槽位数越多，耗时按 <code>n × (n−1)</code> 增长：4 槽 12 对、8 槽 56 对。8 核手机跑满全矩阵要几分钟， 而且会明显发热降频，建议先小规模试。</p>
+<p>槽位数越多，核心对数按 <code>n × (n−1)</code> 增长：4 槽 12 对、8 槽 56 对。 1.0 起每个核心对仍是完整采样（<code>--iterations</code> 次 × <code>--runs</code> 轮），但整个矩阵要跑两遍， 所以耗时约为单遍的 2 倍。作为参照，32 线程 992 格、1,000,000 次 × 3 轮的采样量下， 单遍全矩阵约 6.6 分钟，双遍约 13.2 分钟；命令行版的 <code>--runs</code> 默认是 10 （图形界面版固定 3 轮），采样量按轮数放大，耗时会更长。</p>
+<p>8 核手机跑满全矩阵要十几分钟以上，而且会明显发热降频，建议先小规模试； 中途随时可以按 <code>Ctrl+C</code> 停止，已测到的格子仍会写入 CSV。</p>
 <h2>4. 用 adb 运行（调试用）</h2>
 <pre><code>adb push CoherencyLatency-arm64-v8a /data/local/tmp/cl
 adb shell chmod 755 /data/local/tmp/cl
@@ -77,13 +79,16 @@ x,22.828999,19.089001,20.052500
 19.089001,20.779499,x,20.975498
 20.052500,20.744999,20.975498,x
 Latencies written to core_latencies_20261117_130015.csv</code></pre>
+<p>矩阵的排版与格式和以前完全一样：双遍只改变“保留哪一次读数”，不改变输出格式。 进度条的总数是核心对数的 <strong>2 倍</strong>（两遍都计入），因此跑完两遍才会走到 100%。</p>
 <h3>5.2 CSV</h3>
-<p>与原版 v1.0.5 完全一致：分号分隔、首列 <code>Core i</code>、对角线 <code>x</code>、6 位有效数字。</p>
+<p>与原版 v1.0.5 完全一致：分号分隔、首列 <code>Core i</code>、对角线 <code>x</code>、数值 6 位有效数字（<code>%.6g</code>）。</p>
 <pre><code>;Core 0;Core 1;Core 2;Core 3
 Core 0;x;53.1748;50.1405;49.9725
 Core 1;53.1748;x;52.5533;53.0788</code></pre>
 <h3>5.3 绑核失败时显示 N/A</h3>
 <p>如果某个逻辑槽位绑不上（例如该 CPU 被下线、被 cgroup 排除，或厂商内核拒绝了掩码）， 这一对不会输出数字，而是写 <code>N/A</code>；其余核心对照常测量，程序正常结束（退出码 0）。</p>
+<p>最常见的一种情况是<strong>厂商的 <code>core_ctl</code> / 省电策略把部分核心暂停了</strong>：这些核心不在线， <code>sched_setaffinity</code> 直接返回 <code>EINVAL</code>，程序无法绑定，也无法测量。界面版对这一情况的图例是 「<strong>N/A = 系统为省电暂停了该核心，无法绑定测量</strong>」，命令行版在矩阵里写 <code>N/A</code>， 并在末尾打印一行警告。</p>
+<p>实测例子（小米 Pad 6 Pro，SM8475 / HyperOS，8 核）：cpu5 与 cpu6 被系统暂停， 涉及 14/56 个核心对（25%）为 <code>N/A</code>，其余 42 对正常出数。这是系统省电策略，不是程序缺陷； 程序<strong>不会</strong>用“先喂线程把簇顶起来”之类的办法绕过它，因为那样测到的核心与请求的核心不一致。</p>
 <p>下面是在模拟器上把 CPU3 下线后运行 <code>--cpus 4</code> 的真实输出：</p>
 <pre><code>Latency matrix (ns per operation; diagonal x):
 x,24.990000,24.657501,N/A
@@ -97,10 +102,10 @@ Core 0;x;24.99;24.6575;N/A
 Core 1;24.99;x;37.1937;N/A
 Core 2;24.6575;37.1937;x;N/A
 Core 3;N/A;N/A;N/A;x</code></pre>
-<ul><li><code>N/A</code> <strong>不是 0，也不是“延迟很低”</strong>，它表示这一对没有测到可信数据，做统计时要剔除。</li><li>每轮等待的首轮上限是 20 秒，之后按上一轮实测时间放宽（至少 5 秒），不会像旧版那样固定 500 ms</li></ul>
-<p>  就把整张矩阵判死；某一轮真的卡住时只把这一对记为 <code>N/A</code>，并自动重试一次，其余核心对照常跑完。</p>
-<ul><li>只是“结果里出现 N/A”不会让程序失败；只有用户按 Ctrl+C 或参数错误才会返回非 0。</li><li>想避免 N/A，可以放开对 CPU 的限制（恢复被下线的核、调整 cgroup/cpuset），</li></ul>
-<p>  或缩小槽位数量，例如 <code>--cpus 3</code> 只用前三个槽位。</p>
+<ul><li><code>N/A</code> <strong>不是 0，也不是“延迟很低”</strong>，它表示这一对没有测到可信数据，做统计时要剔除。</li><li>每轮等待的首轮上限是 20 秒，之后按上一轮实测时间放宽（至少 5 秒）；</li></ul>
+<p>  某一轮真的卡住时只把这一对记为 <code>N/A</code>，并自动重试一次，其余核心对照常跑完。   双遍过程中某一遍失败的对不会因为另一遍成功就变成数字——只要有一遍没绑住，这一对就保持 <code>N/A</code>。</p>
+<ul><li>只是“结果里出现 N/A”不会让程序失败；只有用户按 <code>Ctrl+C</code> 或参数错误才会返回非 0。</li><li>想避免 N/A，可以放开对 CPU 的限制（恢复被下线的核、调整 cgroup/cpuset），</li></ul>
+<p>  或被 <code>core_ctl</code> 暂停的核心无法恢复时改用没被暂停的槽位，例如 <code>--cpus 3</code> 只用前三个槽位。</p>
 <ul><li>用 <code>--no-affinity</code> 时不做绑定、也就不会出现 N/A，但这时测的是调度器自由摆放的结果。</li></ul>
 <h3>5.4 CSV 写不进去怎么办</h3>
 <p>当前目录只读时（例如 <code>adb shell</code> 的 <code>/</code>），程序不会丢掉测量结果，而是自动改写到 <code>$TMPDIR</code> 或 <code>/data/local/tmp</code>，并在输出里注明真实路径：</p>
@@ -110,7 +115,7 @@ Latencies written to /data/local/tmp/core_latencies_20261117_125613.csv</code></
 <h2>6. 参数</h2>
 <table><thead><tr><th>参数</th><th>说明</th></tr></thead><tbody>
 <tr><td><code>-i, --iterations N</code></td><td>每个线程的成功操作次数，默认 1,000,000</td></tr>
-<tr><td><code>-r, --runs N</code></td><td>每个核心对的采样次数，默认 10</td></tr>
+<tr><td><code>-r, --runs N</code></td><td>每个核心对的采样轮数，默认 10；1.0 的双遍会把这一采样量完整执行两遍</td></tr>
 <tr><td><code>-m, --mode MODE</code></td><td><code>bounce</code>（默认，两个线程抢同一条 cache line）或 <code>owned</code>（各写各的 line 再读对方的）</td></tr>
 <tr><td><code>--cpus N</code></td><td>最多用 N 个逻辑槽位；不等于绑定到物理核</td></tr>
 <tr><td><code>--perf-only</code></td><td>Apple 专用，Android 上无效果（保留参数是为了命令行一致）</td></tr>
@@ -120,12 +125,30 @@ Latencies written to /data/local/tmp/core_latencies_20261117_125613.csv</code></
 <tr><td><code>--no-affinity</code></td><td>不请求绑核，比较调度器自由摆放时的差异</td></tr>
 <tr><td><code>--list</code></td><td>只打印 CPU 信息</td></tr>
 <tr><td><code>-h, --help</code></td><td>帮助</td></tr>
-<tr><td><code>--version</code></td><td>版本</td></tr>
+<tr><td><code>--version</code></td><td>版本（当前为 <code>1.0</code>）</td></tr>
 </tbody></table>
+<p><code>--runs</code> 只改每一遍内部的轮数，不改遍数：<code>-r 5</code> 仍然要跑两遍，总耗时约为 <code>-r 10</code> 的一半。</p>
 <h2>7. 结果解读</h2>
-<ul><li>测的是<strong>两个线程之间的 cache-line 一致性延迟</strong>，不是核间拓扑的精确标定。</li><li>矩阵行列号是逻辑槽位；Android 上报的核编号还会被 cgroup 的 cpuset 重新编号。</li><li>手机会热降频：同样参数，先跑的几组数值往往比后面低。测对比要固定在电源模式、</li></ul>
+<ul><li>测的是<strong>两个线程之间的 cache-line 一致性延迟</strong>，不是核间拓扑的精确标定。</li><li>矩阵行列号是逻辑槽位；Android 上报的核编号还会被 cgroup 的 cpuset 重新编号。</li><li>矩阵格 <code>[i][j]</code> 表示“线程 i 交给线程 j”的那次传递，两个方向分别测量，数值可以不同；</li></ul>
+<p>  对角线 <code>x</code>（自己到自己没有意义），未测 <code>·</code>，绑核失败 <code>N/A</code>。</p>
+<ul><li>每个核心对的统计量是<strong>最快的一次传递</strong>（峰值基准），不是平均值；</li></ul>
+<p>  1.0 的双遍是“两遍各自的峰值中取更快的那个”，不是把两遍平均。</p>
+<ul><li>手机会热降频：同样参数，先跑的几组数值往往比后面低。测对比要固定在电源模式、</li></ul>
 <p>  关掉后台应用，并在两组之间留出冷却时间。</p>
-<ul><li>矩阵里的 <code>N/A</code> 表示该核心对绑核失败、没有可信数字（见 5.3 节），统计时直接剔除。</li><li><code>--no-affinity</code> 与默认（请求绑核）的差别，可以粗略反映调度器把线程搬来搬去带来的影响。</li><li>不同手机之间的绝对数值不能直接比较，只能在同一台设备、同一状态下横向比参数。</li></ul>
+<ul><li><code>--no-affinity</code> 与默认（请求绑核）的差别，可以粗略反映调度器把线程搬来搬去带来的影响。</li><li>不同手机之间的绝对数值不能直接比较，只能在同一台设备、同一状态下横向比参数。</li></ul>
+<h3>7.1 双遍测量（1.0 起）</h3>
+<p>1.0 的稳定性机制是“整个矩阵完整跑两遍、逐格取较小值”：每一遍都是完整采样 （按 <code>--iterations</code> 与 <code>--runs</code> 跑满所有核心对），两遍彼此独立，然后逐格保留两遍中较小的读数。</p>
+<p>为什么必须是间隔数分钟的两次完整遍历：跳变来自机器全局状态漂移（频率、簇的空闲状态）， 不是同一轮内的噪声；同一进程内相邻轮只隔毫秒级，等于同一份样本。</p>
+<p>实测（32 线程、992 格矩阵，多次重复运行）：</p>
+<table><thead><tr><th>指标</th><th>单遍</th><th>1.0 双遍取小</th></tr></thead><tbody>
+<tr><td>逐格相对离散度中位数</td><td>约 7.0%</td><td>约 3.9%（降 44%）</td></tr>
+<tr><td>离散度 &gt; 20% 的格子</td><td>17.1%</td><td>9.4%</td></tr>
+<tr><td>最差的格子</td><td>938%</td><td>139%</td></tr>
+<tr><td>全矩阵耗时（1,000,000 次 × 3 轮）</td><td>约 6.6 分钟</td><td>约 13.2 分钟</td></tr>
+</tbody></table>
+<ul><li>代价是耗时约 2 倍；随时可以按 <code>Ctrl+C</code> 停止，已测到的格子会保留。</li><li>副作用是数值整体略降：<strong>中位数约 −1.9%、均值约 −4.9%</strong>。</li></ul>
+<p>  因此 1.0 的数值与 0.4 Beta 及更早的单遍版本<strong>不完全可比</strong>，纵向对比请用同一版本、同一台机器、同一组参数。</p>
+<ul><li>减小 <code>--runs</code>、<code>--iterations</code> 或 <code>--cpus</code> 会同时缩短两遍的时间。</li></ul>
 <h2>8. 常见问题</h2>
 <h3><code>No such file or directory</code>（脚本明明在）</h3>
 <p>说明 ABI 选错了。32 位系统不能跑 arm64 程序，反之亦然。用第 2 节的命令确认 ABI。</p>
@@ -135,14 +158,21 @@ Latencies written to /data/local/tmp/core_latencies_20261117_125613.csv</code></
 <p>同上，补 <code>chmod +x</code>，或换到 <code>/data/local/tmp</code> 再试。</p>
 <h3>测出来比电脑高很多</h3>
 <p>正常。手机 CPU 的核间一致性延迟、调度开销、降频都比桌面平台高；模拟器上更是几十到一百多 ns。 这个工具的价值是<strong>横向比较</strong>同一台设备的不同参数/模式，不是和 PC 比绝对值。</p>
+<h3>为什么默认测试要跑很久</h3>
+<p>1.0 起整个矩阵完整跑两遍，每遍都是完整的 1,000,000 次 × <code>--runs</code> 轮采样。 图形界面版、APK 和鸿蒙版固定 1,000,000 次 × 3 轮，32 线程全矩阵约 13 分钟； 命令行版 <code>--runs</code> 默认 10，耗时会按轮数相应放大。先用第 3.3 节的快速测试确认可用， 再决定要不要跑满。</p>
+<h3>数值比以前低了一点</h3>
+<p>1.0 采用双遍逐格取小，读数整体会略降（中位数约 −1.9%、均值约 −4.9%）， 同时逐格离散度明显下降（见 7.1）。这是机制变化，不是测量失败； 与 0.4 Beta 及更早版本的数据不完全可比。</p>
+<h3>结果里的 N/A 是什么</h3>
+<p>表示这一对线程没能真正绑定到请求的 CPU，数值不可用，不是 0、也不是延迟高。 Android 上最常见的原因是厂商 <code>core_ctl</code> 把部分核心暂停了（<code>sched_setaffinity</code> 返回 <code>EINVAL</code>）， 图例写作「N/A = 系统为省电暂停了该核心，无法绑定测量」。海思/联发科等平台的省电策略、 cgroup cpuset 限制、模拟器 CPU 配置不完整也会造成同样的结果（见 5.3 节）。</p>
 <h3>能不能跑满 8 核</h3>
-<p>可以，但很慢也很热。<code>--cpus</code> 不设就是全部逻辑槽位。建议从 2–4 开始。</p>
+<p>可以，但很慢也很热。<code>--cpus</code> 不设就是全部逻辑槽位。建议从 2–4 开始。 8 核 56 对全跑两遍是分钟级到十几分钟的量级，注意散热与电量。</p>
 <h3>会不会影响保修 / 需要 root</h3>
 <p>不需要 root，不写系统分区，不改任何系统设置。程序只在当前目录（或 <code>--csv</code> 指定处）生成一个 CSV。 删除文件即卸载。</p>
 <h2>9. 校验文件完整性</h2>
 <pre><code>sha256sum CoherencyLatency-arm64-v8a</code></pre>
-<p>与 <code>SHA256SUMS</code> 中的值比较。Termux 里没有 <code>sha256sum</code> 时可用 <code>toybox sha256sum</code> 或 <code>busybox sha256sum</code>。</p>
+<p>与 <code>SHA256SUMS</code> 中的值比较。Termux 里没有 <code>sha256sum</code> 时可用 <code>toybox sha256sum</code> 或 <code>busybox sha256sum</code>。发布页另附 <code>SHA256SUMS.txt</code>，覆盖各平台的 zip / exe / apk。</p>
 <h2>10. 源码与构建</h2>
-<p>源码在 <code>Android-移植/</code> 目录（单一 <code>src/main.cpp</code> + <code>build_cli.py</code> + <code>make-android-zip.py</code>）。 构建用 <strong>NDK r21e</strong>（<code>D:/ndk21/android-ndk-r21e</code>），四个目标分别是 <code>aarch64-linux-android21</code>、<code>armv7a-linux-androideabi16</code>、<code>i686-linux-android16</code>、<code>x86_64-linux-android21</code>， 编译参数含 <code>-O3 -static-libstdc++ -s</code>，详见 <code>build_cli.py</code>。</p>
+<p>源码在 <code>Android-移植/</code> 目录（单一 <code>src/main.cpp</code> + <code>build_cli.py</code> + <code>make-android-zip.py</code>）。 双遍测量就实现在这一个 <code>main.cpp</code> 里：矩阵遍历外面套一层“跑两遍”的循环，逐格与上一遍的结果比较并保留较小值， CSV 与终端输出仍走原来的格式化代码。 构建用 <strong>NDK r21e</strong>（<code>D:/ndk21/android-ndk-r21e</code>），四个目标分别是 <code>aarch64-linux-android21</code>、<code>armv7a-linux-androideabi16</code>、<code>i686-linux-android16</code>、<code>x86_64-linux-android21</code>， 编译参数含 <code>-O3 -static-libstdc++ -s</code>，详见 <code>build_cli.py</code>。</p>
+<ul><li>仓库：&lt;https://github.com/ddYIbb/CoherencyLatency-MultiPlatform&gt;（MIT，基于 CapFrameX MicroBenchX 1.0.5）</li><li>发布页：&lt;https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0&gt;</li></ul>
 </body>
 </html>
