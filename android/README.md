@@ -1,13 +1,17 @@
 # CoherencyLatency — Android 原生移植（命令行 + 图形界面 APK）
 
-[MicroBenchX v1.0.5](https://github.com/CXWorld/MicroBenchX) 中 `CoherencyLatency` 的 Android 原生移植版，提供命令行与 APK 图形界面两种形态。
-算法核心（bounce / owned 两种模式、每个核心对多 run 取最小值、对称平均、分号 CSV 输出）与原版一致，
-只把 Windows 的线程 / 亲和性 / 计时层替换为 POSIX + bionic 实现。
+[MicroBenchX v1.0.5](https://github.com/CXWorld/MicroBenchX) 中 `CoherencyLatency` 的 Android 原生移植版，
+提供命令行与 APK 图形界面两种形态。
+
+算法核心（bounce / owned 两种模式、每个核心对多轮取最小值、分号 CSV 输出）与原版一致，
+只把 Windows 的线程 / 亲和性 / 计时层换成 POSIX + bionic 实现。1.0 起两种形态都是
+**整个矩阵完整跑两遍、逐格取两遍中较小的读数**，每遍仍是完整采样。
 
 - 上游项目：<https://github.com/CXWorld/MicroBenchX>（tag v1.0.5，MIT，Copyright (c) 2021 CapFrameX）
 - 原文件：`source/MicroBenchX.Icl/CoherencyLatency.cpp`
-- 版本：`1.3.0`
-- 成品：命令行版 `CoherencyLatency-Android-v1.3.0.zip`（四个可执行文件）与图形界面版 `CoherencyLatency-Android-UI-v1.3.0.apk`（app/ 目录构建）
+- 版本：`1.0`（Release v1.0.0；命令行 `--version` 与 APK 都显示 1.0）
+- 成品：命令行版 `CoherencyLatency-Android-v1.0.0.zip`（781,368 B，四个可执行文件）与
+  图形界面版 `CoherencyLatency-Android-UI-v1.0.0.apk`（545,943 B，versionCode 7，`app/` 目录构建）
 - 系统下限：**Android 4.1（API 16）**；32 位 ABI 按 API 16 编译，64 位 ABI 按 API 21 编译（bionic 的 64 位 ABI 从 21 起才有）
 
 ## 支持的目标
@@ -21,21 +25,36 @@
 
 minSdk 16（Android 4.1 Jelly Bean），NDK r21e（clang 9，是最后一个还能编 API 16 的 LTS 版本）。四个产物都是 PIE 可执行文件，
 只依赖 `libc.so` / `libm.so` / `libdl.so`，已用 `-static-libstdc++` 静态链接 C++ 运行库，
-不需要在设备上额外安装任何库，也不需要 root。产物已用 `-s` strip，体积 289,112 / 161,524 / 304,900 / 330,272 B。
+不需要在设备上额外安装任何库，也不需要 root。产物已用 `-s` strip，体积依次为
+289,112 / 161,524 / 304,900 / 322,080 字节（arm64-v8a / armeabi-v7a / x86 / x86_64）。
+
+## 双遍测量（1.0）
+
+- 整个 n×n 矩阵完整跑两遍，每一遍都是完整采样：每对 `--iterations` 次操作 × `--runs` 轮。
+- 逐格取两遍中**较小**的读数。每对的统计量仍是「最快的一次传递」（峰值基准），
+  双遍是「两遍各自峰值中取更快的那个」，不是把两遍做平均。
+- 收益（32 线程 992 格，多次重复实测）：逐格相对离散度中位数约 7.0% → 约 3.9%（降 44%）；
+  离散度超过 20% 的格子从 17.1% 降到 9.4%；最差格从 938% 降到 139%。
+- 代价：耗时约为单遍的 2 倍。1,000,000 次 × 3 轮的采样量下，32 线程全矩阵单遍约 6.6 分钟、双遍约 13.2 分钟。
+  命令行版 `--runs` 默认 10，采样量更大，耗时会按轮数相应放大；`--runs` 只改每遍内部的轮数，不改遍数。
+- 副作用：逐格取小会让读数整体略降（中位数约 −1.9%、均值约 −4.9%），因此 1.0 的数据与 0.4 Beta 及更早版本不完全可比。
+- 运行中随时可以按 `Ctrl+C`（APK 上点「停止」）中断，已测到的格子保留。
 
 ## 图形界面版 APK（app/）
 
 `app/` 是同一测量核心的 Android GUI 封装：JNI 层 `jni/clbench_jni.cpp` 复用 bounce/owned、线程复用和 O(n²) 矩阵，
-Java 层只负责固定参数、进度回调和矩阵显示。成品 `CoherencyLatency-Android-UI-v1.3.0.apk`
-（minSdk 16，内含 arm64-v8a / armeabi-v7a / x86 / x86_64 四个 `libclbench.so`）。
+并在原生层同样跑两遍、逐格取小（进度在两遍之间单调递增），Java 层只负责固定参数、进度回调和矩阵显示。
+成品 `CoherencyLatency-Android-UI-v1.0.0.apk`（545,943 B，versionCode 7，versionName 1.0，minSdk 16，
+内含 arm64-v8a / armeabi-v7a / x86 / x86_64 四个 `libclbench.so`）。
 
-- 固定默认参数：全部逻辑核心、1,000,000 次、3 轮、Bounce；
+- 固定默认参数：全部逻辑核心、1,000,000 次、3 轮、Bounce；界面不提供修改入口；
+- 整个矩阵跑两遍、逐格取小，因此全矩阵约 13 分钟（32 线程 992 格口径）；
 - 测量中实时显示进度与矩阵（未测 `·`，对角线 `x`，绑核失败 `N/A`），可中途停止并保留部分结果；
 - 完成后自动保存 CSV 到 `getExternalFilesDir(null)/results/`，`导出 CSV…` 走系统 SAF 手动保存；
 - 不申请任何权限（包括网络权限），不需要 root。
 
-**多形态适配。** 同一份 APK（versionCode 6，545,943 B，SHA-256
-`1dc1c071e0f1b98cb58675103786a5c0c6cc3a7d2180e5b5b00e62ac80846e03`）在四种形态下自动切换布局：
+**多形态适配。** 同一份 APK（versionCode 7，545,943 B，SHA-256
+`39f1c85ef2e0a2f0d848f7485d40058da9021b98d6d8a0b5ad951b224c232720`）在四种形态下自动切换布局：
 
 | 形态 | 判定 | 布局 |
 | --- | --- | --- |
@@ -55,8 +74,9 @@ TV 启动时焦点落在「开始测试」，运行中落到「停止」，完�
 python build_apk.py
 ```
 
-脚本依次编译四个 ABI 的 `.so`（每个都 strip）、生成图标、aapt2 编译资源、javac + d8 生成 dex（`--min-api 16`）、打包、
-zipalign 对齐、apksigner 调试证书签名，最终输出到 `../CoherencyLatency-Android-UI-v1.3.0.apk`。
+脚本依次编译四个 ABI 的 `.so`（每个都 strip；64 位切片按 16 KB 页面对齐）、生成图标、aapt2 编译资源、
+javac + d8 生成 dex（`--min-api 16`）、打包、zipalign 对齐、apksigner 调试证书签名，
+最终输出到 `../CoherencyLatency-Android-UI-v1.0.0.apk`。
 用户说明见 `docs/APK使用说明.md`（也有 `.html` / `.pdf`，含界面截图）。
 
 ## 命令行构建
@@ -89,8 +109,8 @@ python build_cli.py          # 一次编完四个 ABI
 python make-android-zip.py
 ```
 
-会生成带 Unix 权限位（四个 ELF 为 0755、文档为 0644）的 `CoherencyLatency-Android-v1.3.0.zip`。
-`build/SHA256SUMS` 由 `tools/gen_cli_sums.py` 生成。
+会生成带 Unix 权限位（四个 ELF 为 0755、文档为 0644）的 `CoherencyLatency-Android-v1.0.0.zip`（781,368 B）。
+`build/SHA256SUMS` 由 `tools/gen_cli_sums.py` 生成；发布页另附覆盖全部资产的 `SHA256SUMS.txt`。
 
 ## 安装到设备
 
@@ -124,35 +144,43 @@ adb shell "cd /data/local/tmp && ./cl -y --cpus 2 -i 100000 -r 2"
 
 ```text
 -i, --iterations N   每个线程的成功操作次数（默认 1000000）
--r, --runs N         每个核心对的采样次数（默认 10）
+-r, --runs N         每个核心对的采样轮数（默认 10；双遍会把该采样量执行两遍）
 -m, --mode MODE      bounce（默认）或 owned
     --cpus N         最多使用 N 个逻辑槽位
     --perf-only      Apple 专用，Android 上无效果
     --csv PATH       CSV 输出路径
 -y, --yes            跳过运行前后的 Enter 等待
     --no-progress    关闭进度条
-    --no-affinity    关闭亲和性提示
+    --no-affinity    关闭亲和性请求
     --list           只打印 CPU 信息
 -h, --help           帮助
-    --version        版本
+    --version        版本（当前为 1.0）
 ```
 
-CSV 格式与原版 v1.0.5 完全一致：分号分隔，首列 `Core i`，对角线 `x`，数值 6 位有效数字。
+CSV 格式与原版 v1.0.5 完全一致：分号分隔，首列 `Core i`，对角线 `x`，数值 6 位有效数字（`%.6g`）。
+矩阵格 `[i][j]` 表示线程 i 交给线程 j 的那次传递，两个方向分别测量、可以不同。
 
 ## Android 上的限制
 
 - **亲和性只是建议**。移植版用 `sched_setaffinity(gettid(), ...)` 请求绑核，但 big.LITTLE 调度器、
   cgroup 和厂商内核都可能覆盖掩码。矩阵的行列号是**逻辑槽位**，不是经过验证的物理核心编号。
+- **厂商省电策略会暂停核心**。小米等平台上的 `core_ctl` 会在负载不足时把部分核心停掉，
+  这些核心不在线，`sched_setaffinity` 直接返回 `EINVAL`，程序无法绑定也无法测量。
+  实测（小米 Pad 6 Pro，SM8475 / HyperOS，8 核）：cpu5、cpu6 被暂停，56 个核心对中 14 对（25%）为 `N/A`。
+  这是系统省电策略，不是程序缺陷；移植版不做「先喂线程把簇顶起来」之类的绕行，
+  因为那样测到的核心与请求的核心不一致。
 - **命令行版与 APK 都校验绑核结果**。每个 worker 在开始前用 `sched_getaffinity` 核对掩码、用 `sched_getcpu()`
   确认落点，每轮测量前后再复核一次；任一 worker 未绑住时，该核心对（含转置格）在矩阵与 CSV 中写 `N/A`，
   终端另打印 `Warning: N core pair(s) could not be pinned ...`，其余核心对照常完成（退出码仍为 0）。
+  APK 的图例写作「N/A = 系统为省电暂停了该核心，无法绑定测量」，并在有 N/A 时标注个数。
 - **单对失败不牵连整张矩阵**。每轮等待首轮上限 20 秒，之后按上一轮实测时间放宽（至少 5 秒）；
   某一轮卡住或时钟不前进时只把这一对记为 `N/A` 并重试一次，不再因为一对超时就整张矩阵作废。
 - **不汇报物理核数**。Android 没有稳定的拓扑接口，`Physical CPUs` 与 `Logical CPUs` 取同一个值
   （模拟器上会额外标注 `(emulator)`）。
-- **会热降频**。手机持续满载几十秒就会降频，测量值随之上升。探索性测试建议
-  `--cpus 2` / `--cpus 4` 配 `-i 100000 -r 2`，正式测量前让设备冷却。
+- **会热降频**。手机持续满载几十秒就会降频，测量值随之上升；双遍测量把满载时间拉长到约 2 倍，
+  更要注意散热与电量。探索性测试建议 `--cpus 2` / `--cpus 4` 配 `-i 100000 -r 2`，正式测量前让设备冷却。
 - **计时依赖 `CLOCK_MONOTONIC`**，跨核迁移不影响，但分辨率取决于内核（通常几十 ns 量级）。
+  ARM 平台另有计时分辨率护栏：本地定时器每跳超过 10 ns 时只保留窗口内的实测值、不做方向聚合，x86 不变。
 - **32 位 ARM 数值偏高**。armeabi-v7a 上 64 位原子不是无锁指令，走 `libatomic` 帮助函数，
   只适合做可用性验证。
 
@@ -166,6 +194,7 @@ CSV 格式与原版 v1.0.5 完全一致：分号分隔，首列 `Core i`，对�
 | `read_cpu_info()` | `sysconf(_SC_NPROCESSORS_CONF/ONLN)` 取较大值（4.x 的 CONF 返回 1）、`_SC_LEVEL1_DCACHE_LINESIZE`、`__system_property_get` |
 | `configure_current_thread()` | `sched_setaffinity(gettid(), ...)` + `pthread_setname_np` |
 | `print_cpu_info()` / `print_usage()` / `main()` | Android 文案与大核小核提示 |
+| 矩阵遍历 | 外层再套一层两遍循环，逐格与上一遍比较保留较小值（进度总计为核心对数的 2 倍） |
 | CSV 写入 | 只读工作目录时回退到 `$TMPDIR` / `/data/local/tmp` |
 
 ## 目录
@@ -188,7 +217,7 @@ android/
 └── LICENSE
 ```
 
-编译产物 `build/` 与发布 zip 不入库，成品在 [Releases](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases)。
+编译产物 `build/` 与发布 zip 不入库，成品在 [Releases](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0)。
 
 ## 许可
 
