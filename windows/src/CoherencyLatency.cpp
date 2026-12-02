@@ -84,7 +84,7 @@ static void cl_debug_log(const char* fmt, ...) {
 
 namespace {
 
-constexpr const char* kVersion = "1.3.0";
+constexpr const char* kVersion = "1.0";
 constexpr int kBarWidth = 60;
 
 // Apple Silicon cache lines are commonly 128 bytes; keep this a compile-time
@@ -416,10 +416,12 @@ CpuInfo read_cpu_info() {
     // unknown rather than presenting logical processors as physical cores.
     info.logical = g_topology.logical_count();
     info.physical = 0;
+#elif defined(__APPLE__)
+    // Already filled from sysctl above.
 #else
-    if (info.logical <= 0) {
-        info.logical = static_cast<int>(std::thread::hardware_concurrency());
-    }
+    // Linux/Android: the struct default of 1 made the old "<= 0" fallback
+    // unreachable, so every Linux build reported a one-CPU matrix.
+    info.logical = static_cast<int>(std::thread::hardware_concurrency());
 #endif
     if (info.logical <= 0) {
         info.logical = 1;
@@ -850,7 +852,26 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
     // Directional measurement buffers.  They are reused by every round, and a
     // round always performs exactly 'iterations' successful stores per worker,
     // so no entry can keep a stale value from an earlier round.
-    const bool use_stamps = iterations >= 8 && iterations <= (1ULL << 22);
+    // The one-way split needs a stamp counter that both cores read from the
+    // same time base.  ARM64's CNTVCT_EL0 and Apple's mach_absolute_time are
+    // system counters, so there the split is a real one-way measurement.
+    // x86 RDTSC is per core, and firmware is not required to synchronise the
+    // cores' TSCs: on a machine where it did not, every hop carries a fixed
+    // per-core offset of tens of cycles, which surfaces as an impossible
+    // 1.6 ns cell in one direction and an inflated 43 ns cell in the other
+    // for the very same pair (i5-8500, 6C6T, measured 2026-12-02: every
+    // pair's two directions summed to a constant 47 ns while the halves
+    // swung from 1.6 to 44.3 ns).  Two unsynchronised clocks cannot recover
+    // a one-way delay, so x86 keeps the round-trip sample: both ends of a
+    // round are timed by one clock, which cancels any per-core offset.
+    constexpr bool kStampSharesOneTimeBase =
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+        false;
+#else
+        true;
+#endif
+    const bool use_stamps = kStampSharesOneTimeBase && iterations >= 8 &&
+                            iterations <= (1ULL << 22);
     std::vector<std::uint64_t> stamps1;
     std::vector<std::uint64_t> stamps2;
     if (use_stamps) {
@@ -903,8 +924,20 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
         throw;
     }
 
-    while (gate.ready.load(std::memory_order_acquire) < 2) {
-        cpu_relax();
+    // A worker that never reaches the gate would spin here forever.  Give the
+    // pair a budget and report it as failed instead of freezing the matrix.
+    {
+        const std::uint64_t ready_deadline = now_ns() + 5000000000ULL;  // 5 s
+        while (gate.ready.load(std::memory_order_acquire) < 2) {
+            if (now_ns() >= ready_deadline) {
+                gate.abort.store(true, std::memory_order_release);
+                gate.round_go.store(config1.rounds, std::memory_order_release);
+                thread1.join();
+                thread2.join();
+                return PairOutcome();
+            }
+            cpu_relax();
+        }
     }
 
     float minimum = std::numeric_limits<float>::infinity();
@@ -914,17 +947,28 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
     std::vector<double> round_forward;
     std::vector<double> round_backward;
     std::vector<float> round_window;
-    const auto wait_round = [&gate](int round) {
+    // A round performs 2 * iterations hand-offs, so its length depends on the
+    // core pair.  A worker that dies or is starved must not hang the matrix:
+    // the first round gets a generous ceiling, later rounds are budgeted from
+    // the measured one, and a stalled round fails only its own pair (N/A).
+    std::uint64_t round_budget_ns = 20000000000ULL;  // 20 s for the first round
+    const auto wait_round = [&gate, &round_budget_ns](int round) {
         // A pair needs only a few microseconds to finish a short round, so a
         // syscall-based wait would outlast the round and, on Windows, could
         // quantise the measured round to a scheduler tick.  Yield instead:
         // SwitchToThread keeps the main thread ready without burning a whole
         // core for long, and rounds stay at their true duration.
+        const std::uint64_t deadline = now_ns() + round_budget_ns;
         while (gate.round_done.load(std::memory_order_acquire) <
                2 * (round + 1)) {
+            if (now_ns() >= deadline) {
+                return false;
+            }
             yield_current_thread();
         }
+        return true;
     };
+    bool stalled = false;
     try {
         for (int round = 0; round < config1.rounds; ++round) {
             // Both workers are waiting for the next round here, so the shared
@@ -935,7 +979,10 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
             const std::uint64_t start = now_ns();
             const std::uint64_t ticks_begin = use_stamps ? cl_stamp() : 0;
             gate.round_go.store(round + 1, std::memory_order_release);
-            wait_round(round);
+            if (!wait_round(round)) {
+                stalled = true;
+                break;
+            }
             const std::uint64_t end = now_ns();
             const std::uint64_t ticks_end = use_stamps ? cl_stamp() : 0;
             if (end <= start) {
@@ -951,6 +998,12 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
             if (value < minimum) {
                 minimum = value;
             }
+            // Budget the next round from this one, so a slow core pair gets a
+            // proportionally longer deadline while a stalled one is caught
+            // quickly.  Mirrors the Android port's first/later-round split.
+            const std::uint64_t elapsed_ns = end - start;
+            round_budget_ns = std::max<std::uint64_t>(
+                5000000000ULL, elapsed_ns * 4 + 2000000000ULL);
             // Directional samples.  The hand-off chain is fixed per mode, so
             // the k-th store of one worker is paired with the store of the
             // other worker it caused:
@@ -960,15 +1013,23 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
             //           w2[k] -> w1[k] -> w2[k+1]
             // Both stamps follow their store, so the difference is the time
             // the peer needed to observe it.
-            if (use_stamps && round > 0 && ticks_end > ticks_begin && end > start) {
+            // round first: it is the only runtime term here, and on x86
+            // use_stamps is a compile-time false that MSVC would otherwise
+            // report as a constant condition (C4127).
+            if (round > 0 && use_stamps && ticks_end > ticks_begin && end > start) {
                 const double ns_per_tick = static_cast<double>(end - start) /
                                            static_cast<double>(ticks_end - ticks_begin);
                 // Resolution guard: an ARM arch timer at ~19.2 MHz ticks
                 // every ~52 ns, coarser than an SMT hop; such stamps carry
                 // heavy quantization noise, so the directional path stays
                 // off and the window value fills every cell.
+                // Skip only this round's direction aggregation, never the
+                // round loop.  Leaving the loop here strands the two workers:
+                // they wait for a round that never comes and the join() below
+                // blocks forever -- the 0/90 hang seen on Apple Silicon, whose
+                // 24 MHz mach/CNTVCT counter always fails this guard.
                 if (ns_per_tick > 10.0) {
-                    goto after_direction;
+                    continue;
                 }
                 double sum_forward = 0.0;
                 double sum_backward = 0.0;
@@ -1039,7 +1100,16 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
         throw;
     }
 
-    after_direction:;
+    if (stalled) {
+        // Release the workers still waiting for a round, then report the pair
+        // as failed (NaN) and let the matrix continue with the next one.
+        gate.abort.store(true, std::memory_order_release);
+        gate.round_go.store(config1.rounds, std::memory_order_release);
+        thread1.join();
+        thread2.join();
+        return PairOutcome();
+    }
+
     thread1.join();
     thread2.join();
 
@@ -1127,8 +1197,13 @@ MatrixResult run_matrix(const Options& options, int n) {
     // keeps the bar alive without changing what is measured.
     const bool owned_mode = options.mode == Mode::Owned;
     const int total_pairs = n * n - n;
-    int done_pairs = 0;
     int unpinned_pairs = 0;
+    // Two full passes over the matrix, per-cell minimum.  Run-to-run jumps
+    // come from machine-wide state drift (clock boost, CCD sleep states),
+    // not from per-round noise, so independent passes minutes apart sample
+    // that drift; the minimum keeps the peak-coherency semantics.
+    const int pass_total = total_pairs * 2;
+    int pass_pass = 0;
     // macOS: map each slot to the QoS band of its core tier so the matrix
     // shows a legible P/M/E structure (see configure_current_thread).
     // On other platforms slot_qos stays -1 (no QoS hint); the QOS_CLASS_*
@@ -1162,8 +1237,9 @@ MatrixResult run_matrix(const Options& options, int n) {
     }
 #endif
     if (options.progress) {
-        print_progress(0, total_pairs);
+        print_progress(0, pass_total);
     }
+    for (int pass = 0; pass < 2; ++pass) {
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
             if (i == j) {
@@ -1175,17 +1251,22 @@ MatrixResult run_matrix(const Options& options, int n) {
             // Cell [i][j] is the hand-off from thread i to thread j.  The
             // directional sample is used when it survived the guard, otherwise
             // the window average of the pair (see run_pair).
-            result.filtered[matrix_index(n, i, j)] =
-                outcome.forward_ns == outcome.forward_ns
+            const float cell_ns = outcome.forward_ns == outcome.forward_ns
                     ? outcome.forward_ns
                     : outcome.latency_ns;
+            const float prior = result.filtered[matrix_index(n, i, j)];
+            result.filtered[matrix_index(n, i, j)] =
+                (prior >= 0.0f && cell_ns >= 0.0f && cell_ns < prior)
+                    ? cell_ns
+                    : (prior >= 0.0f ? prior : cell_ns);
             if (!outcome.affinity_ok) {
                 ++unpinned_pairs;
             }
             if (options.progress) {
-                print_progress(++done_pairs, total_pairs);
+                print_progress(++pass_pass, pass_total);
             }
         }
+    }
     }
 
     if (options.progress) {
