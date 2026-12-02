@@ -11,7 +11,7 @@
 - 原文件：`source/MicroBenchX.Icl/CoherencyLatency.cpp`
 - 版本：`1.0`（Release v1.0.0；命令行 `--version` 与 APK 都显示 1.0）
 - 成品：命令行版 `CoherencyLatency-Android-v1.0.0.zip`（四个可执行文件）与
-  图形界面版 `CoherencyLatency-Android-UI-v1.0.0.apk`（545,943 B，versionCode 7，`app/` 目录构建）
+  图形界面版 `CoherencyLatency-Android-UI-v1.0.0.apk`（541,847 B，versionCode 7，`app/` 目录构建）
 - 系统下限：**Android 4.1（API 16）**；32 位 ABI 按 API 16 编译，64 位 ABI 按 API 21 编译（bionic 的 64 位 ABI 从 21 起才有）
 
 ## 支持的目标
@@ -44,7 +44,7 @@ minSdk 16（Android 4.1 Jelly Bean），NDK r21e（clang 9，是最后一个还�
 
 `app/` 是同一测量核心的 Android GUI 封装：JNI 层 `jni/clbench_jni.cpp` 复用 bounce/owned、线程复用和 O(n²) 矩阵，
 并在原生层同样跑两遍、逐格取小（进度在两遍之间单调递增），Java 层只负责固定参数、进度回调和矩阵显示。
-成品 `CoherencyLatency-Android-UI-v1.0.0.apk`（545,943 B，versionCode 7，versionName 1.0，minSdk 16，
+成品 `CoherencyLatency-Android-UI-v1.0.0.apk`（541,847 B，versionCode 7，versionName 1.0，minSdk 16，
 内含 arm64-v8a / armeabi-v7a / x86 / x86_64 四个 `libclbench.so`）。
 
 - 固定默认参数：全部逻辑核心、1,000,000 次、3 轮、Bounce；界面不提供修改入口；
@@ -53,7 +53,7 @@ minSdk 16（Android 4.1 Jelly Bean），NDK r21e（clang 9，是最后一个还�
 - 完成后自动保存 CSV 到 `getExternalFilesDir(null)/results/`，`导出 CSV…` 走系统 SAF 手动保存；
 - 不申请任何权限（包括网络权限），不需要 root。
 
-**多形态适配。** 同一份 APK（versionCode 7，545,943 B，SHA-256
+**多形态适配。** 同一份 APK（versionCode 7，541,847 B，SHA-256
 `39f1c85ef2e0a2f0d848f7485d40058da9021b98d6d8a0b5ad951b224c232720`）在四种形态下自动切换布局：
 
 | 形态 | 判定 | 布局 |
@@ -158,7 +158,7 @@ adb shell "cd /data/local/tmp && ./cl -y --cpus 2 -i 100000 -r 2"
 ```
 
 CSV 格式与原版 v1.0.5 完全一致：分号分隔，首列 `Core i`，对角线 `x`，数值 6 位有效数字（`%.6g`）。
-矩阵格 `[i][j]` 表示线程 i 交给线程 j 的那次传递，两个方向分别测量、可以不同。
+矩阵格 `[i][j]` 表示线程 i 交给线程 j 的那次传递，两个方向分别测量、可以不同（x86/x86_64 上改为往返测量，两个方向测的是同一个量）。
 
 ## Android 上的限制
 
@@ -180,7 +180,7 @@ CSV 格式与原版 v1.0.5 完全一致：分号分隔，首列 `Core i`，对�
 - **会热降频**。手机持续满载几十秒就会降频，测量值随之上升；双遍测量把满载时间拉长到约 2 倍，
   更要注意散热与电量。探索性测试建议 `--cpus 2` / `--cpus 4` 配 `-i 100000 -r 2`，正式测量前让设备冷却。
 - **计时依赖 `CLOCK_MONOTONIC`**，跨核迁移不影响，但分辨率取决于内核（通常几十 ns 量级）。
-  ARM 平台另有计时分辨率护栏：本地定时器每跳超过 10 ns 时只保留窗口内的实测值、不做方向聚合，x86 不变。
+  ARM 平台另有计时分辨率护栏：本地定时器每跳超过 10 ns 时只保留窗口内的实测值、不做方向聚合；x86/x86_64 上不做方向拆分，单元格取往返时间的一半。
 - **32 位 ARM 数值偏高**。armeabi-v7a 上 64 位原子不是无锁指令，走 `libatomic` 帮助函数，
   只适合做可用性验证。
 
