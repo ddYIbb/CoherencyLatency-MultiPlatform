@@ -129,7 +129,7 @@ Latencies written to /data/local/tmp/core_latencies_20261117_125613.csv</code></
 </tbody></table>
 <p><code>--runs</code> 只改每一遍内部的轮数，不改遍数：<code>-r 5</code> 仍然要跑两遍，总耗时约为 <code>-r 10</code> 的一半。</p>
 <h2>7. 结果解读</h2>
-<ul><li>测的是<strong>两个线程之间的 cache-line 一致性延迟</strong>，不是核间拓扑的精确标定。</li><li>矩阵行列号是逻辑槽位；Android 上报的核编号还会被 cgroup 的 cpuset 重新编号。</li><li>矩阵格 <code>[i][j]</code> 表示“线程 i 交给线程 j”的那次传递，两个方向分别测量，数值可以不同；</li></ul>
+<ul><li>测的是<strong>两个线程之间的 cache-line 一致性延迟</strong>，不是核间拓扑的精确标定。</li><li>矩阵行列号是逻辑槽位；Android 上报的核编号还会被 cgroup 的 cpuset 重新编号。</li><li>矩阵格 <code>[i][j]</code> 表示“线程 i 交给线程 j”的那次传递，两个方向分别测量，数值可以不同（x86/x86_64 上改为往返测量，两个方向测的是同一个量）；</li></ul>
 <p>  对角线 <code>x</code>（自己到自己没有意义），未测 <code>·</code>，绑核失败 <code>N/A</code>。</p>
 <ul><li>每个核心对的统计量是<strong>最快的一次传递</strong>（峰值基准），不是平均值；</li></ul>
 <p>  1.0 的双遍是“两遍各自的峰值中取更快的那个”，不是把两遍平均。</p>
