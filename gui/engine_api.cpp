@@ -291,11 +291,19 @@ int cl_run_matrix(const ClRunConfig* config, ClProgressFn progress,
         std::vector<float> cells(cell_count, -1.0f);
 
         const int total_pairs = n * n - n;
-        int done_pairs = 0;
         int unpinned_pairs = 0;
         int aborted = 0;
         const std::uint64_t start_ns = now_ns();
+        // Two full passes over the matrix, per-cell minimum.  Run-to-run
+        // jumps come from machine-wide state drift (clock boost, CCD sleep
+        // states), not from per-round noise, so independent passes minutes
+        // apart sample that drift; the minimum keeps the peak-coherency
+        // semantics.  Progress keeps increasing across passes so the GUIs
+        // see a monotonic counter (HarmonyOS requires strict increase).
+        const int pass_total = total_pairs * 2;
+        int pass_pass = 0;
 
+        for (int pass = 0; pass < 2 && aborted == 0; ++pass) {
         for (int i = 0; i < n && aborted == 0; ++i) {
             for (int j = 0; j < n; ++j) {
                 if (i == j) {
@@ -347,15 +355,19 @@ int cl_run_matrix(const ClRunConfig* config, ClProgressFn progress,
                     outcome.forward_ns == outcome.forward_ns
                         ? outcome.forward_ns
                         : outcome.latency_ns;
-                cells[matrix_index(n, i, j)] = cell_ns;
+                const float prior = cells[matrix_index(n, i, j)];
+                cells[matrix_index(n, i, j)] =
+                    (prior >= 0.0f && cell_ns >= 0.0f && cell_ns < prior)
+                        ? cell_ns
+                        : (prior >= 0.0f ? prior : cell_ns);
                 if (!outcome.affinity_ok) {
                     ++unpinned_pairs;
                 }
-                ++done_pairs;
+                ++pass_pass;
                 if (progress != nullptr) {
                     ClProgress update;
-                    update.done = done_pairs;
-                    update.total = total_pairs;
+                    update.done = pass_pass;
+                    update.total = pass_total;
                     update.i = i;
                     update.j = j;
                     update.latency_ns = cell_ns;
@@ -364,6 +376,7 @@ int cl_run_matrix(const ClRunConfig* config, ClProgressFn progress,
                     progress(progress_context, &update);
                 }
             }
+        }
         }
 
         if (!aborted && cl_abort_requested(abort_flag)) {
@@ -378,8 +391,11 @@ int cl_run_matrix(const ClRunConfig* config, ClProgressFn progress,
         out->n = n;
         out->unpinned_pairs = unpinned_pairs;
         out->aborted = aborted;
-        out->pairs_done = done_pairs;
-        out->pairs_total = total_pairs;
+        // Both counters count pair measurements, not distinct pairs: the
+        // matrix is measured twice, so a completed run reports 2*(n*n-n).
+        // GUIs label the completion with the distinct pair count instead.
+        out->pairs_done = pass_pass;
+        out->pairs_total = pass_total;
         out->elapsed_seconds = now_seconds_since(start_ns);
         out->cells = new float[cell_count];
         std::memcpy(out->cells, cells.data(), cell_count * sizeof(float));
