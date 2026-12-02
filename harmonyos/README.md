@@ -24,7 +24,8 @@
 | 已验证 | ADA-AL10U（nova 12 Ultra 星耀版，Kirin 9000SL，9 线程 / 6 物理核 / 3 簇，HarmonyOS 7.0.0.111 / API 26）：9×9（72 个有序线程对）验收连续 10 次 72/72、0 个 N/A；另在 AL00U 同规格真机上完成开发期验证 |
 | 设计支持 | HarmonyOS 5.0.0（API 12）及以上；phone / tablet / 2in1 / tv / wearable / car；arm64-v8a 真机、x86_64 模拟器；2–20 线程；有/无 SMT、单簇/多簇、大小核/多簇均由 sysfs 实测适配 |
 | 形态验证 | 直板手机（nova 12 Ultra / AL10U、AL00U）、折叠屏（Mate X7）、阔折叠（Pura X Max）、三折叠（Huawei TripleFold，9 种折叠形态）、平板（MatePad Pro 13）、2in1 折叠（Huawei 2in1 Foldable，half-open/open/close）、电视（Huawei TV，遥控器 D-pad 焦点）、圆形手表（Huawei Wearable 466×466）、方形手表（Huawei Wearable Kids 480×408）、车机（Huawei Car 3402×1620）：均完成 12/12 或 72/72 实测 |
-| 未验证 | HarmonyOS 4.x 及更早；32 位 ABI；未逐台实测的后续机型与新 SoC 的调度行为 |
+| 不适用 | HarmonyOS 4.x 及更早（安卓底座，请使用 Android 版）；32 位 ABI（HarmonyOS NEXT 只有 arm64-v8a） |
+| 未验证 | 未逐台实测的后续机型与新 SoC 的调度行为 |
 
 工程 `compatibleSdkVersion` 为 `5.0.0(12)`，`targetSdkVersion` 为 `26.0.0`。**“设计支持”不等于“所有机型都已验证”**：同一 HAP 通常能在 API 12+ 的 arm64 设备上安装运行，但厂商调度器是否允许绑核、允许绑哪些核必须实机确认；程序会探测真实落点，绑不住就显示 `N/A`。
 
