@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// CoherencyLatency 1.3.0 - Windows 11 / Fluent desktop front end (spec v3).
+// CoherencyLatency 1.0 - Windows 11 / Fluent desktop front end (spec v3).
 //
 // Win32 + GDI/GDI+ + DWM only, /MT static CRT.  Native BUTTON / COMBOBOX /
 // PROGRESS_CLASS controls; the NxN heat matrix is its own child window that
@@ -1024,8 +1024,8 @@ std::wstring BuildStatusText() {
             return Fmt(L"测量中 0/%d · 用时 %.1f s", g_app.pairsTotal,
                        g_app.elapsed);
         case Phase::Finished:
-            return Fmt(L"完成 · %d 个线程对 · 用时 %.1f s", g_app.pairsDone,
-                       g_app.elapsed);
+            return Fmt(L"完成 · %d 个线程对（每对 2 遍）· 用时 %.1f s",
+                       g_app.threads * (g_app.threads - 1), g_app.elapsed);
         case Phase::Stopped:
             return Fmt(L"已停止 · 完成 %d/%d 个线程对 · 用时 %.1f s",
                        g_app.pairsDone, g_app.pairsTotal, g_app.elapsed);
@@ -1142,7 +1142,7 @@ int CountTextLines(HFONT font, const std::wstring& text, float maxWidth) {
 // ---------------------------------------------------------------------------
 constexpr wchar_t kTitleText[] = L"CoherencyLatency";
 constexpr wchar_t kSubtitleText[] = L"缓存一致性延迟测试 · Windows 桌面版";
-constexpr wchar_t kVersionText[] = L"1.3.0";
+constexpr wchar_t kVersionText[] = L"1.0";
 constexpr wchar_t kDeviceTitleText[] = L"设备信息";
 constexpr wchar_t kStartText[] = L"开始测试";
 constexpr wchar_t kStopText[] = L"停止";
@@ -2568,10 +2568,10 @@ std::wstring ResolveResultDir() {
 
 void BuildFooterText() {
     if (g_app.resultDir.empty()) {
-        g_app.footerText = L"CoherencyLatency 1.3.0";
+        g_app.footerText = L"CoherencyLatency 1.0";
         return;
     }
-    g_app.footerText = Fmt(L"CoherencyLatency 1.3.0 · 结果自动保存到 %s",
+    g_app.footerText = Fmt(L"CoherencyLatency 1.0 · 结果自动保存到 %s",
                            g_app.resultDir.c_str());
 }
 
@@ -3808,7 +3808,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         winX = work.left;
     }
 
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kMainClass, L"CoherencyLatency 1.3.0",
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kMainClass, L"CoherencyLatency 1.0",
                                 kMainStyle, winX, winY, std::max(winW, Pxi(kMinW)),
                                 std::max(winH, Pxi(kMinH)), nullptr, nullptr, instance,
                                 nullptr);
