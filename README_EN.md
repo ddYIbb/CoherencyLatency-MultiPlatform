@@ -56,7 +56,7 @@ Notes:
 - **On ARM64 Windows** the launcher itself (x86) runs through the built-in emulation layer, while the embedded ARM64 payload executes natively.
 - **Architecture-adaptive, no version picking.** One file covers two macOS architectures; one file covers three Windows architectures. `--version` and `--list` confirm that the program starts correctly on your machine.
 - **HarmonyOS must be signed locally.** The release contains an unsigned HAP and full source; debug certificates/profiles are bound to device UDIDs and cannot be shared. Signing steps are in the bundled `自行签名说明.md`.
-- **HarmonyOS compatibility boundary.** Verified on nova 12 Ultra (ADA-AL10U, Kirin 9000SL, 9 threads / 6 physical cores, HarmonyOS 7.0.0.111 / API 26). API 12+ arm64 devices usually install, but whether the vendor scheduler allows pinning must be confirmed on the device — pairs that cannot be pinned show `N/A`. HarmonyOS 4.x, 32-bit ABIs and untested models remain unverified.
+- **HarmonyOS compatibility boundary.** Verified on nova 12 Ultra (ADA-AL10U, Kirin 9000SL, 9 threads / 6 physical cores, HarmonyOS 7.0.0.111 / API 26). API 12+ arm64 devices usually install, but whether the vendor scheduler allows pinning must be confirmed on the device — pairs that cannot be pinned show `N/A`. HarmonyOS 4.x and earlier are Android-based - use the Android build (APK or CLI) there. HarmonyOS NEXT is arm64-v8a only: there is no 32-bit ABI, and this package ships arm64-v8a for devices plus x86_64 for the emulator. Untested newer models still need on-device confirmation of pinning.
 
 > This is an unofficial port and is not affiliated with, or endorsed by, CapFrameX or CXWorld.
 
