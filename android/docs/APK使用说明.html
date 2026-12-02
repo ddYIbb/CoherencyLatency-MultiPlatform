@@ -23,7 +23,7 @@
 </head>
 <body>
 <h1>CoherencyLatency Android 图形界面版 · 使用说明</h1>
-<p><strong>版本：</strong> 1.0（versionName <code>1.0</code>，versionCode 7，Release v1.0.0） <strong>安装包：</strong> <code>CoherencyLatency-Android-UI-v1.0.0.apk</code>（545,943 B / 533.1 KiB） <strong>适用系统：</strong> Android 4.1（API 16）及以上 <strong>架构：</strong> 同一个 APK 内含 arm64-v8a、armeabi-v7a、x86、x86_64 四个原生库，安装时自动选择 <strong>界面：</strong> 手机、平板、圆形手表、Android TV 共用一个 APK，自动适配 <strong>许可：</strong> MIT（基于 CapFrameX 的 MicroBenchX v1.0.5） <strong>本次修订：</strong> 1.0 把整个矩阵改成<strong>完整跑两遍、逐格取较小值</strong>（每遍仍是 1,000,000 次 × 3 轮），全矩阵约 13 分钟； N/A 图例改为「N/A = 系统为省电暂停了该核心，无法绑定测量」并在有 N/A 时标注个数；版本号统一为 1.0（versionCode 7）</p>
+<p><strong>版本：</strong> 1.0（versionName <code>1.0</code>，versionCode 7，Release v1.0.0） <strong>安装包：</strong> <code>CoherencyLatency-Android-UI-v1.0.0.apk</code>（541,847 B / 533.1 KiB） <strong>适用系统：</strong> Android 4.1（API 16）及以上 <strong>架构：</strong> 同一个 APK 内含 arm64-v8a、armeabi-v7a、x86、x86_64 四个原生库，安装时自动选择 <strong>界面：</strong> 手机、平板、圆形手表、Android TV 共用一个 APK，自动适配 <strong>许可：</strong> MIT（基于 CapFrameX 的 MicroBenchX v1.0.5） <strong>本次修订：</strong> 1.0 把整个矩阵改成<strong>完整跑两遍、逐格取较小值</strong>（每遍仍是 1,000,000 次 × 3 轮），全矩阵约 13 分钟； N/A 图例改为「N/A = 系统为省电暂停了该核心，无法绑定测量」并在有 N/A 时标注个数；版本号统一为 1.0（versionCode 7）</p>
 <p>---</p>
 <h2>1. 这是什么</h2>
 <p><code>CoherencyLatency</code> 测量一条缓存行在两个逻辑 CPU 之间来回传递需要多少纳秒。它来自 <a href="https://github.com/CXWorld/MicroBenchX">MicroBenchX v1.0.5</a> 的 <code>CoherencyLatency</code>，本 APK 是它的 Android 原生移植版， 测量核心用 C++ 写成（<code>libclbench.so</code>），外面套一层轻量 Java 界面：</p>
@@ -76,7 +76,7 @@ adb install -r CoherencyLatency-Android-UI-v1.0.0.apk</code></pre>
 <tr><td>固定参数</td><td>全部逻辑核心 · 1,000,000 次 · 3 轮 · Bounce。这一版不提供调节项，打开即可测；整个矩阵跑两遍。</td></tr>
 <tr><td>开始测试 / 停止</td><td>开始后「停止」才可用；停止会保留已完成的部分结果。</td></tr>
 <tr><td>进度行</td><td>例如「测量中 4/12 · C1↔C0 33.7 ns · 用时 4.8 s」；绑核失败时该对显示「C1↔C0 N/A（无法绑核）」。总数是核心对数的 2 倍（两遍都计入）。</td></tr>
-<tr><td>结果矩阵</td><td>实时刷新，单位 ns/op；未测的格子显示 <code>·</code>，对角线显示 <code>x</code>，绑核失败显示 <code>N/A</code>。运行中标题是「实时原始值 · ns/op」，完成后变成「最终结果 · 双向独立 · ns/op」。</td></tr>
+<tr><td>结果矩阵</td><td>实时刷新，单位 ns/op；未测的格子显示 <code>·</code>，对角线显示 <code>x</code>，绑核失败显示 <code>N/A</code>。运行中标题是「实时原始值 · ns/op」，完成后变成「最终结果 · ns/op」。</td></tr>
 <tr><td>导出 CSV…</td><td>手动选择保存位置（系统文件选择器）。</td></tr>
 </tbody></table>
 <h3>3.2 平板 / 大屏横屏（两栏）</h3>
@@ -115,7 +115,7 @@ adb install -r CoherencyLatency-Android-UI-v1.0.0.apk</code></pre>
 <p>参数固定为默认值（全部逻辑核心 / 100 万次 / 3 轮 / Bounce），直接点 <strong>开始测试</strong> 即可。 1.0 起整个矩阵完整跑两遍、逐格取小，所以耗时约为单遍的 2 倍。</p>
 <p>运行中会看到实时进度和逐渐填满的矩阵：</p>
 <p>!<a href="screenshots/apk-02-running.png">运行中</a></p>
-<ul><li>4 核模拟器上 12 个核心对单遍约 2.5~4 秒跑完（受系统负载影响），双遍按 2 倍估算；核心越多耗时越长；</li><li>进度条的总数是核心对数的 2 倍，两遍都计入，所以第一遍结束时只是一半；</li><li>中途点 <strong>停止</strong>，已跑完的格子会保留，标题变成「已停止 · 部分结果」；</li><li>跑完后标题变成「最终结果 · 双向独立 · ns/op」，状态行显示「完成 · N 个核心对 · 用时 X s」，</li></ul>
+<ul><li>4 核模拟器上 12 个核心对单遍约 2.5~4 秒跑完（受系统负载影响），双遍按 2 倍估算；核心越多耗时越长；</li><li>进度条的总数是核心对数的 2 倍，两遍都计入，所以第一遍结束时只是一半；</li><li>中途点 <strong>停止</strong>，已跑完的格子会保留，标题变成「已停止 · 部分结果」；</li><li>跑完后标题变成「最终结果 · ns/op」，状态行显示「完成 · N 个核心对 · 用时 X s」，</li></ul>
 <p>  （有 N/A 时还会带上「M 个 N/A（无法绑核）」），并自动保存 CSV。</p>
 <p>!<a href="screenshots/apk-06-stopped.png">已停止</a></p>
 <p>!<a href="screenshots/apk-03-finished.png">完成</a></p>
@@ -123,7 +123,7 @@ adb install -r CoherencyLatency-Android-UI-v1.0.0.apk</code></pre>
 <p>---</p>
 <h2>5. 结果怎么看</h2>
 <p>!<a href="screenshots/apk-03-finished.png">结果</a></p>
-<ul><li>单位是 <strong>ns/op</strong>：一次原子操作往返的延迟，<strong>越低越好</strong>；</li><li>矩阵是<strong>双向独立</strong>的：<code>C0</code> 行 <code>C1</code> 列是 C0→C1，<code>C1</code> 行 <code>C0</code> 列是 C1→C0，两个方向分别测量，数值可以不同；</li><li>对角线是 <code>x</code>（自己到自己没有意义），没测的格子是 <code>·</code>；</li><li><code>N/A</code> 表示这个核心对<strong>没能绑定成功</strong>，数值不可用；它不是 0，也不是「延迟特别高」；</li><li>每个核心对的统计量是<strong>最快的一次传递</strong>（峰值基准）；1.0 的双遍是「两遍各自的最快值中取更快的那一个」，</li></ul>
+<ul><li>单位是 <strong>ns/op</strong>：一次原子操作往返的延迟，<strong>越低越好</strong>；</li><li>矩阵是<strong>双向独立</strong>的：<code>C0</code> 行 <code>C1</code> 列是 C0→C1，<code>C1</code> 行 <code>C0</code> 列是 C1→C0，两个方向分别测量，数值可以不同（x86/x86_64 上改为往返测量，两个方向测的是同一个量）；</li><li>对角线是 <code>x</code>（自己到自己没有意义），没测的格子是 <code>·</code>；</li><li><code>N/A</code> 表示这个核心对<strong>没能绑定成功</strong>，数值不可用；它不是 0，也不是「延迟特别高」；</li><li>每个核心对的统计量是<strong>最快的一次传递</strong>（峰值基准）；1.0 的双遍是「两遍各自的最快值中取更快的那一个」，</li></ul>
 <p>  不是把两遍做平均；</p>
 <ul><li>同一颗 SoC 上，Bounce 通常在几十纳秒；Owned 因为要跨两次缓存行，数值一般更高。</li></ul>
 <p><strong>N/A 的图例写法：</strong> 矩阵下方那行说明文字在 1.0 里是 「<strong>N/A = 系统为省电暂停了该核心，无法绑定测量</strong>」；只要本次结果里有 N/A， 它还会带上个数，例如「N/A = 系统为省电暂停了该核心，无法绑定测量（共 14 个）」。 没有 N/A 时这行说明不显示。</p>
