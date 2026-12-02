@@ -7,7 +7,7 @@
 
 ## 1. 文件说明
 
-Release 中的 `CoherencyLatency-Windows-v1.0.0.exe` 是一个单文件启动器（768,000 字节）。内部嵌入了三份原生程序，启动时按当前系统自动选择对应版本，释放到临时目录运行，退出后自动删除临时文件。
+Release 中的 `CoherencyLatency-Windows-v1.0.0.exe` 是一个单文件启动器（759,808 字节）。内部嵌入了三份原生程序，启动时按当前系统自动选择对应版本，释放到临时目录运行，退出后自动删除临时文件。
 
 | 内嵌 payload | 适用系统 | 最低系统 |
 | --- | --- | --- |
@@ -205,7 +205,7 @@ Warning: 10 core pair(s) could not be pinned to the requested processors; those 
 
 - 不要把 Windows 与 macOS 的数值直接比较，平台和调度模型不同（macOS 只有尽力而为的 QoS 提示，没有硬绑定）。
 - 建议连接电源、关闭其他负载、避免热降频后再测；笔记本在电池模式下可能被降频。
-- ARM 平台（Windows on ARM）有计时分辨率护栏：本地定时器每跳超过 10 ns 时，程序只保留窗口内的实测值、不做方向聚合，避免用低分辨率定时器把相邻核对的延迟算错；x86/x64 行为不变。
+- ARM 平台（Windows on ARM）有计时分辨率护栏：本地定时器每跳超过 10 ns 时，程序只保留窗口内的实测值、不做方向聚合，避免用低分辨率定时器把相邻核对的延迟算错。x86/x64 上不做方向拆分：RDTSC 每核独立，两核各读自己的时钟无法还原单程延迟，单元格取「一次往返 / 2」，上下三角测的是同一个往返量、差异仅为独立测量噪声（ARM64 仍按单方向测量）。
 
 ## 8. 性能与内存
 
@@ -265,7 +265,7 @@ CoherencyLatency-Windows-v1.0.0.exe --yes --cpus 4 --iterations 100000 --runs 3
 certutil -hashfile CoherencyLatency-Windows-v1.0.0.exe SHA256
 ```
 
-把输出与上面的 SHA-256 或 Release 中的 `SHA256SUMS.txt` 比较。文件大小应为 768,000 字节。
+把输出与上面的 SHA-256 或 Release 中的 `SHA256SUMS.txt` 比较。文件大小应为 759,808 字节。
 
 ## 10. 卸载
 
