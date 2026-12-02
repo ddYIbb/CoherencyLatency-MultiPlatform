@@ -68,7 +68,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.3.0";
+constexpr const char* kVersion = "1.0";
 constexpr int kBarWidth = 60;
 
 // Apple Silicon cache lines are commonly 128 bytes; keep this a compile-time
@@ -697,8 +697,24 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
     // Directional sampling is only useful when a round has enough hand-offs
     // for the mean to be stable, and the buffer must stay small enough for
     // huge iteration counts.
-    const bool use_stamps =
-        iterations >= 8 && iterations <= (1ULL << 22);
+    // The one-way split needs a stamp counter that both cores read from the
+    // same time base.  ARM64's CNTVCT_EL0 is a system counter, so there the
+    // split is a real one-way measurement.  x86 RDTSC is per core and the
+    // firmware is not required to synchronise the cores' TSCs: when it does
+    // not, every hop carries a fixed per-core offset, which shows up as an
+    // impossible 1.6 ns cell in one direction and an inflated 43 ns cell in
+    // the other for the very same pair (i5-8500, 6C6T, 2026-12-02: both
+    // directions of every pair summed to a constant 47 ns).  Two
+    // unsynchronised clocks cannot recover a one-way delay, so x86 keeps the
+    // round-trip sample, whose two ends are timed by one clock.
+    constexpr bool kStampSharesOneTimeBase =
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+        false;
+#else
+        true;
+#endif
+    const bool use_stamps = kStampSharesOneTimeBase && iterations >= 8 &&
+                            iterations <= (1ULL << 22);
     std::vector<std::uint64_t> stamps1;
     std::vector<std::uint64_t> stamps2;
     if (use_stamps) {
@@ -807,15 +823,20 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
             //           w2[k] -> w1[k] -> w2[k+1]
             // Both stamps follow their store, so the difference is the time
             // the peer needed to observe it.
-            if (use_stamps && round > 0 && ticks_end > ticks_begin && end > start) {
+            if (round > 0 && use_stamps && ticks_end > ticks_begin && end > start) {
                 const double ns_per_tick = static_cast<double>(end - start) /
                                            static_cast<double>(ticks_end - ticks_begin);
                 // Resolution guard: an ARM arch timer at ~19.2 MHz ticks
                 // every ~52 ns, coarser than an SMT hop; such stamps carry
                 // heavy quantization noise, so the directional path stays
                 // off and the window value fills every cell.
+                // Skip only this round's direction aggregation, never the
+                // round loop.  Leaving the loop here strands the two workers:
+                // they wait for a round that never comes and the join() below
+                // blocks forever -- the 0/90 hang seen on Apple Silicon, whose
+                // 24 MHz mach/CNTVCT counter always fails this guard.
                 if (ns_per_tick > 10.0) {
-                    goto after_direction;
+                    continue;
                 }
                 double sum_forward = 0.0;
                 double sum_backward = 0.0;
@@ -886,7 +907,6 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
         throw;
     }
 
-    after_direction:;
     thread1.join();
     thread2.join();
 
