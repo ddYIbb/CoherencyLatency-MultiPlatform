@@ -32,7 +32,7 @@
 - 取小会让数值整体略降（中位数约 −1.9%、均值约 −4.9%），与 0.4 Beta 及更早的数据不完全可比；做纵向对比时请以同一版本、同一参数为准。
 - 跳变的根因是整机状态漂移（频率、簇空闲状态），同一进程内相邻轮只隔毫秒级，等于同一份样本；只有相隔数分钟的两次独立完整测量才会采到不同状态，所以第二遍必须是完整的独立遍历，而不是在同一进程里简单加轮数。
 
-其它现状（0.4 Beta 已完成、1.0 继续有效）：Windows 图形界面 32 线程矩阵不再随机出现 `N/A`；ARM 平台加入计时分辨率护栏（本地定时器每跳 > 10 ns 时跳过方向聚合，只保留窗口实测值）；Android 矩阵改为与其它平台一致的单元格背景热力填充；Windows / macOS 矩阵格子过小时自动隐藏行 / 列线程号；鸿蒙已完成 11 类设备形态实测并支持遥控器方向键操作；Android 图形界面对无法绑定的核心对给出明确原因说明。
+其它现状（0.4 Beta 已完成、1.0 继续有效）：Windows 图形界面 32 线程矩阵不再随机出现 `N/A`；ARM 平台加入计时分辨率护栏（本地定时器每跳 > 10 ns 时跳过方向聚合，只保留窗口实测值）；x86/x86_64 不做方向拆分、单元格取往返时间的一半（上下三角为同一个量，差异仅来自独立测量噪声）；Android 矩阵改为与其它平台一致的单元格背景热力填充；Windows / macOS 矩阵格子过小时自动隐藏行 / 列线程号；鸿蒙已完成 11 类设备形态实测并支持遥控器方向键操作；Android 图形界面对无法绑定的核心对给出明确原因说明。
 
 ## 系统兼容性
 
@@ -46,7 +46,7 @@
 | Windows（图形界面） | `CoherencyLatency-Windows-GUI-v1.0.0.zip` | x86 / x64：Windows Vista SP2（2009）；ARM64：Windows 10 | 原生 Win32 界面，跟随系统深色模式与强调色；单文件启动器同样自动匹配 x86、x64、ARM64 |
 | Android（命令行） | `CoherencyLatency-Android-v1.0.0.zip` | Android 4.1（API 16） | 四个独立可执行文件：arm64-v8a / armeabi-v7a / x86 / x86_64；在 Termux 或 adb shell 中运行 |
 | Android（图形界面） | `CoherencyLatency-Android-UI-v1.0.0.apk` | Android 4.1（API 16） | 同一个 APK 内含 arm64-v8a、armeabi-v7a、x86、x86_64 四个原生库；versionCode 7；手机、平板、圆形手表、Android TV 通用 |
-| 鸿蒙 | `CoherencyLatency-鸿蒙-v1.0.0.zip`（未签名 HAP） | 鸿蒙 5.0.0（API 12） | arm64-v8a 真机 / x86_64 模拟器；手机、折叠屏、阔折叠、三折叠、平板、2in1、电视、圆形/方形手表、车机（11 类设备形态已实测）；动态识别 2–20 个逻辑线程 |
+| 鸿蒙 | `CoherencyLatency-HarmonyOS-v1.0.0.zip`（未签名 HAP） | 鸿蒙 5.0.0（API 12） | arm64-v8a 真机 / x86_64 模拟器；手机、折叠屏、阔折叠、三折叠、平板、2in1、电视、圆形/方形手表、车机（11 类设备形态已实测）；动态识别 2–20 个逻辑线程 |
 
 几点说明：
 
@@ -74,7 +74,7 @@
 | Windows（图形界面） | [CoherencyLatency-Windows-GUI-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Windows-GUI-v1.0.0.zip) |
 | Android（命令行） | [CoherencyLatency-Android-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Android-v1.0.0.zip) |
 | Android（图形界面） | [CoherencyLatency-Android-UI-v1.0.0.apk](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Android-UI-v1.0.0.apk) |
-| 鸿蒙 | [CoherencyLatency-鸿蒙-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-鸿蒙-v1.0.0.zip) |
+| 鸿蒙 | [CoherencyLatency-HarmonyOS-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-HarmonyOS-v1.0.0.zip) |
 | 全部成品 | [CoherencyLatency-QuanBuChengPin-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-QuanBuChengPin-v1.0.0.zip) |
 
 macOS 版下载后解压得到一个可执行文件。如果首次打开被 Gatekeeper 拦截，请右键选择“打开”，或执行 `xattr -dr com.apple.quarantine CoherencyLatency` 清除隔离属性。
@@ -100,7 +100,8 @@ Windows 和 macOS 还各有一个**图形界面版**：同样的测量核心，�
 
 - **Android 上被系统暂停的核心。** 厂商的省电策略（core_ctl）会把部分核心从可调度集合里摘掉，此时 `sched_setaffinity` 返回 `EINVAL`，这些核心对无法测量，矩阵里显示 `N/A`，图例写明「N/A = 系统为省电暂停了该核心，无法绑定测量」。实例：小米 Pad 6 Pro（SM8475 / HyperOS）8 个核心中 cpu5、cpu6 被暂停，涉及 14/56 个核心对（25%）。这是系统策略而非程序缺陷；程序不会用「喂线程顶起集群」之类的办法绕开，那会污染测量。
 - **macOS 无法硬绑定。** 程序只请求尽力而为的 QoS 提示，调度器仍可能在性能核与能效核之间迁移线程；矩阵下标是逻辑槽位，不是经过验证的物理核心编号，因此 macOS 不会出现 `N/A`。
-- **ARM 计时分辨率护栏。** 本地定时器每跳 > 10 ns 时（部分 ARM 平台）不做方向聚合，只保留窗口实测值，避免低分辨率定时器算错 SMT 相邻核对；x86 行为不变。
+- **ARM 计时分辨率护栏。** 本地定时器每跳 > 10 ns 时（部分 ARM 平台）不做方向聚合，只保留窗口实测值，避免低分辨率定时器算错 SMT 相邻核对。
+- **x86 不做方向拆分。** x86 的 RDTSC 是每核独立的计数器，固件不保证各核同步；两核各读自己的时钟无法还原单程延迟（实测同一对的两个方向之和恒为 47 ns，单方向却在 1.6–44.3 ns 之间摆动）。x86/x86_64 上单元格改取「一次往返 / 2」，上下三角测的是同一个量，差异仅为独立测量的噪声；ARM64 / Apple Silicon 的 CNTVCT_EL0 与 mach_absolute_time 是系统级时基，仍按单方向测量。
 - **双遍的代价。** 耗时约 2 倍、数值整体略降，见上文「当前版本」。
 
 ## 与原项目的关系
