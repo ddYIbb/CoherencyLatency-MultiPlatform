@@ -165,7 +165,7 @@ public class MainActivity extends Activity {
             statusBuilder.append("测量中 ").append(done).append('/').append(total)
                     .append(" · C").append(first).append("↔C").append(second);
             if (latencyNs != latencyNs) {
-                statusBuilder.append(" N/A（绑核失败）");
+                statusBuilder.append(" N/A（无法绑核）");
             } else {
                 statusBuilder.append(' ');
                 appendTenths(statusBuilder, latencyNs);
@@ -500,7 +500,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        matrixNote = text("N/A = 该核心对未能绑定到指定 CPU", isWatch ? 9.5f : 11f,
+        matrixNote = text("N/A = 系统为省电暂停了该核心，无法绑定测量", isWatch ? 9.5f : 11f,
                 textTertiary(), false);
         matrixNote.setVisibility(View.GONE);
         LinearLayout.LayoutParams noteParams = wrapParams();
@@ -677,11 +677,11 @@ public class MainActivity extends Activity {
             donePairs = totalPairs;
             progressBar.setProgress(totalPairs);
             renderMatrix(true);
-            matrixCaption.setText("最终结果 · 双向独立 · ns/op");
+            matrixCaption.setText("最终结果 · ns/op");
             final int naPairs = countNaPairs();
             if (naPairs > 0) {
                 statusText.setText(String.format(Locale.US,
-                        "完成 · %d 个核心对 · %d 个 N/A（绑核失败） · 用时 %.2f s",
+                        "完成 · %d 个核心对 · %d 个 N/A（无法绑核） · 用时 %.2f s",
                         totalPairs, naPairs, elapsedMs / 1000.0));
             } else {
                 statusText.setText(String.format(Locale.US,
@@ -815,7 +815,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (naPairs > 0) {
-            matrixNote.setText("N/A = 该核心对未能绑定到指定 CPU（" + naPairs + " 个）");
+            matrixNote.setText("N/A = 系统为省电暂停了该核心，无法绑定测量（共 " + naPairs + " 个）");
             matrixNote.setVisibility(View.VISIBLE);
         } else {
             matrixNote.setVisibility(View.GONE);
