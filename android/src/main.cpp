@@ -74,7 +74,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.3.0";
+constexpr const char* kVersion = "1.0";
 constexpr int kBarWidth = 60;
 
 // Apple Silicon cache lines are 128 bytes, ARM/ARM64 Android devices and x86
@@ -982,7 +982,24 @@ PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
     // Spec 9A: per-operation direction stamps.  Enabled when the per-worker
     // stamp buffer fits comfortably in memory; every round re-writes the
     // buffers from index 0, so one buffer of 'iterations' entries suffices.
-    const bool use_stamps = iterations >= 8 && iterations <= (1ULL << 22);
+    // The one-way split needs a stamp counter that both cores read from the
+    // same time base.  ARM64's CNTVCT_EL0 is a system counter, so there the
+    // split is a real one-way measurement.  x86 RDTSC is per core and the
+    // firmware is not required to synchronise the cores' TSCs: when it does
+    // not, every hop carries a fixed per-core offset, which shows up as an
+    // impossible 1.6 ns cell in one direction and an inflated 43 ns cell in
+    // the other for the very same pair (i5-8500, 6C6T, 2026-12-02: both
+    // directions of every pair summed to a constant 47 ns).  Two
+    // unsynchronised clocks cannot recover a one-way delay, so x86 keeps the
+    // round-trip sample, whose two ends are timed by one clock.
+    constexpr bool kStampSharesOneTimeBase =
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+        false;
+#else
+        true;
+#endif
+    const bool use_stamps = kStampSharesOneTimeBase && iterations >= 8 &&
+                            iterations <= (1ULL << 22);
     std::vector<std::uint64_t> stamps1;
     std::vector<std::uint64_t> stamps2;
     if (use_stamps) {
@@ -1113,7 +1130,7 @@ PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
             //           w2[k] -> w1[k] -> w2[k+1]
             // Both stamps follow their store, so the difference is the time
             // the peer needed to observe it.
-            if (use_stamps && round > 0) {
+            if (round > 0 && use_stamps) {
                 const std::uint64_t ticks_end = cl_stamp();
                 if (ticks_end > ticks_begin && end > start) {
                     const double ns_per_tick =
@@ -1282,11 +1299,17 @@ MatrixResult run_matrix(const Options& options, int n) {
     // keeps the bar alive without changing what is measured.
     const bool owned_mode = options.mode == Mode::Owned;
     const int total_pairs = n * n - n;
-    int done_pairs = 0;
     int unpinned_pairs = 0;
+    // Two full passes over the matrix, per-cell minimum.  Run-to-run jumps
+    // come from machine-wide state drift (clock boost, cluster idle states),
+    // not from per-round noise, so independent passes minutes apart sample
+    // that drift; the minimum keeps the peak-coherency semantics.
+    const int pass_total = total_pairs * 2;
+    int pass_pass = 0;
     if (options.progress) {
-        print_progress(0, total_pairs);
+        print_progress(0, pass_total);
     }
+    for (int pass = 0; pass < 2; ++pass) {
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
             if (i == j) {
@@ -1304,16 +1327,22 @@ MatrixResult run_matrix(const Options& options, int n) {
             }
             // Spec 9A: prefer the forward direction of this ordered pair;
             // fall back to the window value when the stamps were unusable.
+            const float cell_ns = outcome.forward_ns == outcome.forward_ns
+                                      ? outcome.forward_ns
+                                      : outcome.latency_ns;
+            const float prior = result.filtered[matrix_index(n, i, j)];
             result.filtered[matrix_index(n, i, j)] =
-                outcome.forward_ns == outcome.forward_ns ? outcome.forward_ns
-                                                         : outcome.latency_ns;
+                (prior >= 0.0f && cell_ns >= 0.0f && cell_ns < prior)
+                    ? cell_ns
+                    : (prior >= 0.0f ? prior : cell_ns);
             if (!outcome.affinity_ok) {
                 ++unpinned_pairs;
             }
             if (options.progress) {
-                print_progress(++done_pairs, total_pairs);
+                print_progress(++pass_pass, pass_total);
             }
         }
+    }
     }
 
     if (options.progress) {
