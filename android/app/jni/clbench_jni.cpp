@@ -455,8 +455,24 @@ PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
     // Directional sampling is only useful when a round has enough hand-offs
     // for the mean to be stable, and the buffer must stay small enough for
     // huge iteration counts.
-    const bool use_stamps =
-        iterations >= 8 && iterations <= (1ULL << 22);
+    // The one-way split needs a stamp counter that both cores read from the
+    // same time base.  ARM64's CNTVCT_EL0 is a system counter, so there the
+    // split is a real one-way measurement.  x86 RDTSC is per core and the
+    // firmware is not required to synchronise the cores' TSCs: when it does
+    // not, every hop carries a fixed per-core offset, which shows up as an
+    // impossible 1.6 ns cell in one direction and an inflated 43 ns cell in
+    // the other for the very same pair (i5-8500, 6C6T, 2026-12-02: both
+    // directions of every pair summed to a constant 47 ns).  Two
+    // unsynchronised clocks cannot recover a one-way delay, so x86 keeps the
+    // round-trip sample, whose two ends are timed by one clock.
+    constexpr bool kStampSharesOneTimeBase =
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+        false;
+#else
+        true;
+#endif
+    const bool use_stamps = kStampSharesOneTimeBase && iterations >= 8 &&
+                            iterations <= (1ULL << 22);
     std::vector<std::uint64_t> stamps1;
     std::vector<std::uint64_t> stamps2;
     if (use_stamps) {
@@ -599,7 +615,7 @@ PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
             //           w2[k] -> w1[k] -> w2[k+1]
             // Both stamps follow their store, so the difference is the time
             // the peer needed to observe it.
-            if (use_stamps && round > 0 && ticks_end > ticks_begin && end > begin) {
+            if (round > 0 && use_stamps && ticks_end > ticks_begin && end > begin) {
                 const double ns_per_tick = static_cast<double>(end - begin) /
                                            static_cast<double>(ticks_end - ticks_begin);
                 // Resolution guard: an ARM arch timer at ~19.2 MHz ticks
@@ -1009,11 +1025,21 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
         }
     }
 
-    std::vector<float> matrix(static_cast<std::size_t>(n) * n, 0.0f);
-    int done_pairs = 0;
+    // -1.0f marks "not measured yet" so the two-pass minimum can tell a
+    // fresh cell from a real 0; the diagonal is restored to 0.0f at the end.
+    std::vector<float> matrix(static_cast<std::size_t>(n) * n, -1.0f);
     bool aborted = false;
+    // Two full passes over the matrix, per-cell minimum.  Run-to-run jumps
+    // come from machine-wide state drift (clock boost, cluster idle states),
+    // not from per-round noise, so independent passes minutes apart sample
+    // that drift; the minimum keeps the peak-coherency semantics.  Progress
+    // keeps increasing across passes so the Java layer sees a monotonic
+    // counter.
+    const int pass_total = total_pairs * 2;
+    int pass_pass = 0;
 
     try {
+        for (int pass = 0; pass < 2 && !aborted; ++pass) {
         for (int row = 0; row < n && !aborted; ++row) {
             for (int column = 0; column < n; ++column) {
                 if (row == column) {
@@ -1056,15 +1082,23 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
                                                ? pair.forward_ns
                                                : pair.latency_ns)
                                         : std::numeric_limits<float>::quiet_NaN();
-                matrix[static_cast<std::size_t>(row) * n + column] = value;
-                ++done_pairs;
+                const float prior =
+                    matrix[static_cast<std::size_t>(row) * n + column];
+                matrix[static_cast<std::size_t>(row) * n + column] =
+                    (prior >= 0.0f && value >= 0.0f && value < prior)
+                        ? value
+                        : (prior >= 0.0f ? prior : value);
+                ++pass_pass;
 
-                emit_pair(sink, row, column, value, done_pairs, total_pairs);
+                emit_pair(sink, row, column,
+                          matrix[static_cast<std::size_t>(row) * n + column],
+                          pass_pass, pass_total);
                 if (sink.failed) {
                     aborted = true;
                     break;
                 }
             }
+        }
         }
     } catch (const std::exception& error) {
         store_error(error.what());
@@ -1081,6 +1115,12 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
     // No averaging and no mirroring: matrix[row * n + column] is the
     // measurement of thread row signalling thread column, so the two directions
     // of a pair stay independent (the matrix may legitimately be asymmetric).
+
+    // The diagonal is never measured; restore the neutral zero after the
+    // -1.0f "unmeasured" sentinel used to seed the two-pass minimum.
+    for (int i = 0; i < n; ++i) {
+        matrix[static_cast<std::size_t>(i) * n + i] = 0.0f;
+    }
 
     store_result(std::move(matrix), n);
     return 0;
