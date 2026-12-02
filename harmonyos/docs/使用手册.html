@@ -71,7 +71,7 @@
 <ul><li>读取 <code>/sys/devices/system/cpu/online</code> 得到在线逻辑线程；</li><li>读取每个 CPU 的 <code>topology/thread_siblings_list</code>，同一物理核的两个线程标为 SMT 兄弟；</li><li>优先按 <code>physical_package_id</code> 分簇；读不到或不唯一时退回 <code>cpu_capacity</code>，再退回 <code>cpuinfo_max_freq</code>；</li><li>最高性能核按<strong>单核</strong> capacity（缺失时按最高频率）取全局最高档，避免把同一 package 里的中核误当大核；</li><li>矩阵尺寸 N 随实际线程数变化，支持 2–20；线程多时矩阵可横向滚动。</li></ul>
 <p>HarmonyOS 的部分机型会由厂商调度器接管 CPU 亲和性：应用对某些核心调用 <code>sched_setaffinity</code> 时，函数可能返回成功，但内核实际把线程放到别的核。因此应用会：</p>
 <ul><li>启动时逐线程探测能否稳定落核；</li><li>测量时每轮再次核实真实落点，落点不符时重试；</li><li>对最高性能核交叉对使用精确单线程掩码再试最多 24 次；</li><li>实在绑不住的线程对显示 N/A，不会用错误的核的数据冒充结果。</li></ul>
-<p><strong>跨版本/跨机型</strong>：工程以 HarmonyOS 5.0.0（API 12）为最低兼容版本，targetSdkVersion 26.0.0；系统版本更高时直接沿用同一套 API。HarmonyOS 4.x 及更早版本未做真机验证，32 位 ABI 未提供。矩阵尺寸、SMT 标签、簇和最高性能核都从 sysfs 读取，因此同系统版本的不同机型通常不需要改程序，但仍需实机验证绑核可用性；换到没有 SMT、单簇或四簇的设备同样自适应。</p>
+<p><strong>跨版本/跨机型</strong>：工程以 HarmonyOS 5.0.0（API 12）为最低兼容版本，targetSdkVersion 26.0.0；系统版本更高时直接沿用同一套 API。HarmonyOS 4.x 及更早是安卓底座，请使用 Android 版；HarmonyOS NEXT 只有 arm64-v8a，不存在 32 位 ABI。矩阵尺寸、SMT 标签、簇和最高性能核都从 sysfs 读取，因此同系统版本的不同机型通常不需要改程序，但仍需实机验证绑核可用性；换到没有 SMT、单簇或四簇的设备同样自适应。</p>
 <p>本机示例：9 个逻辑 CPU、6 个物理核（CPU 3/4、CPU 5/6、CPU 7/8 为超线程对），矩阵为 9×9。换一台设备，线程数、SMT 标签、簇、最高性能核与矩阵大小都会自动变化，不需要改程序。</p>
 <h2>8. 常见问题</h2>
 <p><strong>Q：为什么矩阵大小不是固定的 9×9？</strong>   A：矩阵按设备实际在线逻辑线程数构建。9×9 只是本机示例；最多支持 20 线程（20×20）。线程多时矩阵可以左右滑动。</p>
