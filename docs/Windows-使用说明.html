@@ -26,7 +26,7 @@
 <p><strong>版本：</strong> 1.0（Release v1.0.0，基于 CapFrameX MicroBenchX 1.0.5）   <strong>适用平台：</strong> Windows Vista SP2 / 7 / 8 / 8.1 / 10 / 11；x86 与 x64 最低 Vista SP2，ARM64 需 Windows 10。单文件启动器自动匹配当前系统，不需要安装运行库。</p>
 <blockquote><p><strong>关于 <code>N/A</code></strong>：Windows 版会真正把线程绑定到指定的逻辑处理器，并在绑定后复核；系统拒绝绑定、线程没有落到请求的核心时，该格写 <code>N/A</code>。<code>N/A</code> 表示“这一格没有可信的数字”，不是 0。相对地，macOS 版没有硬绑定能力，不会出现 <code>N/A</code>，两边的输出不能混用同一套判读规则（见 macOS 使用手册）。</p></blockquote>
 <h2>1. 文件说明</h2>
-<p>Release 中的 <code>CoherencyLatency-Windows-v1.0.0.exe</code> 是一个单文件启动器（768,000 字节）。内部嵌入了三份原生程序，启动时按当前系统自动选择对应版本，释放到临时目录运行，退出后自动删除临时文件。</p>
+<p>Release 中的 <code>CoherencyLatency-Windows-v1.0.0.exe</code> 是一个单文件启动器（759,808 字节）。内部嵌入了三份原生程序，启动时按当前系统自动选择对应版本，释放到临时目录运行，退出后自动删除临时文件。</p>
 <table><thead><tr><th>内嵌 payload</th><th>适用系统</th><th>最低系统</th></tr></thead><tbody>
 <tr><td>x86</td><td>32 位 Windows</td><td>Vista SP2</td></tr>
 <tr><td>x64</td><td>64 位 Windows</td><td>Vista SP2</td></tr>
@@ -115,7 +115,7 @@ N/A,18.902114,x</code></pre>
 <h3>7.2 数值口径</h3>
 <ul><li>每个核心对的统计量是“最快的一次传递”（峰值基准），不是平均值；双遍是“两遍各自峰值中取更快的那个”，不做跨遍平均。</li><li>矩阵格 <code>[i][j]</code> 表示线程 i 交给线程 j 的延迟，对角线为 <code>x</code>，未测为 <code>·</code>，绑核失败为 <code>N/A</code>。</li><li>矩阵下标是逻辑处理器编号（逻辑槽位），不一定等于物理核心编号。</li><li>1.0 的双遍取小会让数值整体略降（中位数约 −1.9%、均值约 −4.9%），与 0.4 Beta 之前的数据不完全可比；跨版本对比请保持同一版本、同一台机器、同一组参数。</li><li>每对线程的耗时会随 <code>--runs</code> 增大而增加，<code>--runs</code> 越大结果越稳定，但耗时也越长。</li></ul>
 <h3>7.3 跨平台比较</h3>
-<ul><li>不要把 Windows 与 macOS 的数值直接比较，平台和调度模型不同（macOS 只有尽力而为的 QoS 提示，没有硬绑定）。</li><li>建议连接电源、关闭其他负载、避免热降频后再测；笔记本在电池模式下可能被降频。</li><li>ARM 平台（Windows on ARM）有计时分辨率护栏：本地定时器每跳超过 10 ns 时，程序只保留窗口内的实测值、不做方向聚合，避免用低分辨率定时器把相邻核对的延迟算错；x86/x64 行为不变。</li></ul>
+<ul><li>不要把 Windows 与 macOS 的数值直接比较，平台和调度模型不同（macOS 只有尽力而为的 QoS 提示，没有硬绑定）。</li><li>建议连接电源、关闭其他负载、避免热降频后再测；笔记本在电池模式下可能被降频。</li><li>ARM 平台（Windows on ARM）有计时分辨率护栏：本地定时器每跳超过 10 ns 时，程序只保留窗口内的实测值、不做方向聚合，避免用低分辨率定时器把相邻核对的延迟算错。x86/x64 上不做方向拆分：RDTSC 每核独立，两核各读自己的时钟无法还原单程延迟，单元格取「一次往返 / 2」，上下三角测的是同一个往返量、差异仅为独立测量噪声（ARM64 仍按单方向测量）。</li></ul>
 <h2>8. 性能与内存</h2>
 <p>在保持命令行参数、采样次数、统计口径和输出格式不变的前提下，实现上做了以下处理：</p>
 <ul><li><strong>线程只创建一次</strong>：每个核心对只创建两个工作线程，用逐轮的启动闸门复用它们跑完所有 run 和两遍采样；线程创建和销毁的开销不进入测量窗口。</li><li><strong>计时改成整数高精度时钟</strong>：使用 <code>QueryPerformanceCounter</code>（频率只查一次），换算全程整数运算；不再使用毫秒精度的 <code>ftime</code>，短测试的时间分辨率不再受 1 ms 限制。</li><li><strong>矩阵内存由 O(n² × runs) 降到 O(n²)</strong>：每得到一个样本就与当前最小值比较并保留较小者，只保留最终的 n × n 最小延迟矩阵，不再保存每个核心对、每次 run 的原始样本。以 32 个逻辑槽位为例，矩阵固定为 4 KB（32 × 32 × 4 字节），并且不随 <code>--runs</code> 或测量遍数增长。</li><li><strong>没有堆分配</strong>：采样用的 cache-line 单元改为栈上对象，<code>bounce</code> 和 <code>owned</code> 两种模式都不再使用 <code>new</code>/<code>make_unique</code>，整个程序没有显式的动态内存分配。</li><li><strong>进度条更跟手</strong>：每完成一个核心对就重绘一次，不会跑完一整行才刷新（核心多时不会长时间停在 <code>[&amp;gt;] 0 %</code>）。</li><li><strong>输出完全不变</strong>：CSV 的列顺序、对角线 <code>x</code>、6 位有效数字精度与原版一致；双遍只改变保留哪个值，不改变格式。</li></ul>
@@ -139,7 +139,7 @@ N/A,18.902114,x</code></pre>
 <p>1.0 采用双遍取小，逐格数值会整体略降（中位数约 −1.9%、均值约 −4.9%），同时逐格离散度明显下降。这是机制变化，不是测量失败。要和旧数据对比，请用同一版本、同一台机器、同一组参数重新测量。</p>
 <h3>想确认文件没有损坏</h3>
 <pre><code>certutil -hashfile CoherencyLatency-Windows-v1.0.0.exe SHA256</code></pre>
-<p>把输出与上面的 SHA-256 或 Release 中的 <code>SHA256SUMS.txt</code> 比较。文件大小应为 768,000 字节。</p>
+<p>把输出与上面的 SHA-256 或 Release 中的 <code>SHA256SUMS.txt</code> 比较。文件大小应为 759,808 字节。</p>
 <h2>10. 卸载</h2>
 <p>直接删除 exe 即可。程序不写注册表、不装后台服务、不在系统目录留下文件；运行时释放的 payload 在退出后自动删除，CSV 默认写在当前工作目录。</p>
 <h2>11. 源码构建</h2>
