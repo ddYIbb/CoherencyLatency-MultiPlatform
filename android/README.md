@@ -54,7 +54,7 @@ minSdk 16（Android 4.1 Jelly Bean），NDK r21e（clang 9，是最后一个还�
 - 不申请任何权限（包括网络权限），不需要 root。
 
 **多形态适配。** 同一份 APK（versionCode 7，541,847 B，SHA-256
-`39f1c85ef2e0a2f0d848f7485d40058da9021b98d6d8a0b5ad951b224c232720`）在四种形态下自动切换布局：
+`81ad0a43e874dc4eb811728b21a65df8df53a596ad948f8f57ec022ae493e6f5`）在四种形态下自动切换布局：
 
 | 形态 | 判定 | 布局 |
 | --- | --- | --- |
