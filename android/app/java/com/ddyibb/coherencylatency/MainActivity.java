@@ -134,6 +134,8 @@ public class MainActivity extends Activity {
     private boolean running = false;
     private int donePairs = 0;
     private int totalPairs = 0;
+    /** Distinct thread pairs; donePairs/totalPairs count measurements (two passes). */
+    private int pairCount = 0;
     private long startMillis = 0;
     private String lastCsv = null;
     private String lastCsvName = null;
@@ -163,7 +165,7 @@ public class MainActivity extends Activity {
             progressBar.setProgress(done);
             statusBuilder.setLength(0);
             statusBuilder.append("测量中 ").append(done).append('/').append(total)
-                    .append(" · C").append(first).append("↔C").append(second);
+                    .append(" 次 · C").append(first).append("↔C").append(second);
             if (latencyNs != latencyNs) {
                 statusBuilder.append(" N/A（无法绑核）");
             } else {
@@ -609,7 +611,8 @@ public class MainActivity extends Activity {
         live = new float[cores * cores];
         Arrays.fill(live, -1f);
         donePairs = 0;
-        totalPairs = cores * (cores - 1);
+        pairCount = cores * (cores - 1);
+        totalPairs = pairCount;
         running = true;
         lastCsv = null;
         lastCsvName = null;
@@ -681,12 +684,12 @@ public class MainActivity extends Activity {
             final int naPairs = countNaPairs();
             if (naPairs > 0) {
                 statusText.setText(String.format(Locale.US,
-                        "完成 · %d 个核心对 · %d 个 N/A（无法绑核） · 用时 %.2f s",
-                        totalPairs, naPairs, elapsedMs / 1000.0));
+                        "完成 · %d 个核心对（每对 2 遍）· %d 个 N/A（无法绑核） · 用时 %.2f s",
+                        pairCount, naPairs, elapsedMs / 1000.0));
             } else {
                 statusText.setText(String.format(Locale.US,
-                        "完成 · %d 个核心对 · 用时 %.2f s",
-                        totalPairs, elapsedMs / 1000.0));
+                        "完成 · %d 个核心对（每对 2 遍）· 用时 %.2f s",
+                        pairCount, elapsedMs / 1000.0));
             }
 
             lastCsv = NativeBench.csv();
@@ -702,11 +705,11 @@ public class MainActivity extends Activity {
             final int naPairs = countNaPairs();
             if (naPairs > 0) {
                 statusText.setText(String.format(Locale.US,
-                        "已停止 · 完成 %d/%d 个核心对 · %d 个 N/A",
+                        "已停止 · 已完成 %d/%d 次测量（每对 2 遍）· %d 个 N/A",
                         donePairs, totalPairs, naPairs));
             } else {
                 statusText.setText(String.format(Locale.US,
-                        "已停止 · 完成 %d/%d 个核心对", donePairs, totalPairs));
+                        "已停止 · 已完成 %d/%d 次测量（每对 2 遍）", donePairs, totalPairs));
             }
             setSavedMessage(null);
         } else {
