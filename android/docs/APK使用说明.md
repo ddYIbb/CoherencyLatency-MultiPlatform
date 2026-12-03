@@ -1,7 +1,7 @@
 # CoherencyLatency Android 图形界面版 · 使用说明
 
 **版本：** 1.0（versionName `1.0`，versionCode 7，Release v1.0.0）
-**安装包：** `CoherencyLatency-Android-UI-v1.0.0.apk`（541,847 B / 533.1 KiB）
+**安装包：** `CoherencyLatency-Android-UI-v1.0.0.apk`（541,847 B / 529.1 KiB）
 **适用系统：** Android 4.1（API 16）及以上
 **架构：** 同一个 APK 内含 arm64-v8a、armeabi-v7a、x86、x86_64 四个原生库，安装时自动选择
 **界面：** 手机、平板、圆形手表、Android TV 共用一个 APK，自动适配
@@ -214,7 +214,7 @@ Android TV 上界面按 1.7 倍放大，并用左右两栏铺满 16:9 屏幕：
 - 4 核模拟器上 12 个核心对单遍约 2.5~4 秒跑完（受系统负载影响），双遍按 2 倍估算；核心越多耗时越长；
 - 进度条的总数是核心对数的 2 倍，两遍都计入，所以第一遍结束时只是一半；
 - 中途点 **停止**，已跑完的格子会保留，标题变成「已停止 · 部分结果」；
-- 跑完后标题变成「最终结果 · ns/op」，状态行显示「完成 · N 个核心对 · 用时 X s」，
+- 跑完后标题变成「最终结果 · ns/op」，状态行显示「完成 · N 个核心对（每对 2 遍）· 用时 X s」，
   （有 N/A 时还会带上「M 个 N/A（无法绑核）」），并自动保存 CSV。
 
 ![已停止](screenshots/apk-06-stopped.png)
@@ -464,7 +464,7 @@ A：测量核心、参数含义、CSV 格式完全相同；APK 只是多了一�
 APK SHA-256：
 
 ```text
-39f1c85ef2e0a2f0d848f7485d40058da9021b98d6d8a0b5ad951b224c232720
+81ad0a43e874dc4eb811728b21a65df8df53a596ad948f8f57ec022ae493e6f5
 ```
 
 设备上可用 Termux 校验：
