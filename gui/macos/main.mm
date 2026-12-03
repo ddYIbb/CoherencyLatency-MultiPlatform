@@ -1,4 +1,4 @@
-// CoherencyLatency 1.3.0 - macOS desktop GUI front end (native AppKit).
+// CoherencyLatency 1.0 - macOS desktop GUI front end (native AppKit).
 //
 // GUI_SPEC.md v3 section 3: the macOS front end is a *native* Mac application,
 // not a cross-platform skin:
@@ -1256,7 +1256,7 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
     _subtitleLabel = [self makeLabel:@"缓存一致性延迟测试 · macOS 桌面版"
                                 font:CLUIFont(kSubtitleFontSize)
                               colour:CLSecondaryColour()];
-    _versionLabel = [self makeLabel:@"1.3.0" font:CLDigitFont(kVersionFontSize)
+    _versionLabel = [self makeLabel:@"1.0" font:CLDigitFont(kVersionFontSize)
                              colour:CLTertiaryColour()];
     _versionLabel.alignment = NSTextAlignmentRight;
 
@@ -1545,8 +1545,26 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
     // Height of the "T0..Tn-1" header row, which now lives in its own view.
     metrics.headerH = CLTextHeight(CLDigitFont(kMatrixHeaderFontSize));
 
-    metrics.titleW = CLTextWidth(_titleLabel.stringValue, titleFont) + 2.0;
-    metrics.versionW = CLTextWidth(_versionLabel.stringValue, versionFont) + 2.0;
+    // Measure the header labels the way AppKit will lay them out, not with
+    // sizeWithAttributes: the field cell adds its own inset and its own idea of
+    // the line, so a width computed from the string alone came out a few points
+    // short and both the title and the version were drawn with a trailing
+    // ellipsis ("CoherencyLaten...", "1....").  sizeToFit asks the same cell
+    // that draws the text, so the frame always fits.
+    if (titleFont != nil) {
+        _titleLabel.font = titleFont;
+        [_titleLabel sizeToFit];
+        metrics.titleW = std::ceil(NSWidth(_titleLabel.frame)) + 2.0;
+    } else {
+        metrics.titleW = CLTextWidth(_titleLabel.stringValue, nil) + 2.0;
+    }
+    if (versionFont != nil) {
+        _versionLabel.font = versionFont;
+        [_versionLabel sizeToFit];
+        metrics.versionW = std::ceil(NSWidth(_versionLabel.frame)) + 2.0;
+    } else {
+        metrics.versionW = CLTextWidth(_versionLabel.stringValue, nil) + 2.0;
+    }
     metrics.lowLabelW = CLTextWidth(_legendLowLabel.stringValue, legendFont);
     metrics.highLabelW = CLTextWidth(_legendHighLabel.stringValue, legendFont);
     metrics.matrixLabelW = CLMatrixLabelWidth(metrics.threads);
@@ -1705,7 +1723,7 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
             break;
         case CLStatusRunning: {
             add(@"测量中 ", ui);
-            add([NSString stringWithFormat:@"%d/%d", _model.done, _model.total], digits);
+            add([NSString stringWithFormat:@"%d/%d 次", _model.done, _model.total], digits);
             if (_model.lastI >= 0 && _model.lastJ >= 0) {
                 add(@" · ", ui);
                 add([NSString stringWithFormat:@"T%d↔T%d ", _model.lastI,
@@ -1732,14 +1750,18 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
         }
         case CLStatusDone:
             add(@"完成 · ", ui);
-            add([NSString stringWithFormat:@"%d", _model.total], digits);
-            add(@" 个线程对 · 用时 ", ui);
+            // _model.total counts pair measurements (two passes over the
+            // matrix), not distinct pairs; the line names the thread pairs.
+            add([NSString stringWithFormat:@"%d",
+                                          _model.n * (_model.n - 1)],
+                digits);
+            add(@" 个线程对（每对 2 遍）· 用时 ", ui);
             add([NSString stringWithFormat:@"%.1f s", _model.elapsed], digits);
             break;
         case CLStatusStopped:
-            add(@"已停止 · 完成 ", ui);
+            add(@"已停止 · 已完成 ", ui);
             add([NSString stringWithFormat:@"%d/%d", _model.done, _model.total], digits);
-            add(@" 个线程对 · 用时 ", ui);
+            add(@" 次测量（每对 2 遍）· 用时 ", ui);
             add([NSString stringWithFormat:@"%.1f s", _model.elapsed], digits);
             break;
         case CLStatusFailed:
