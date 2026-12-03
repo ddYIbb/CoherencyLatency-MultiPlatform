@@ -692,10 +692,10 @@ struct Index {
         const rowLabel: string = 'T' + this.coreIds[result.row];
         const columnLabel: string = 'T' + this.coreIds[result.column];
         if (Number.isNaN(result.latency)) {
-          this.statusText = '测量中 ' + result.done + '/' + result.total + ' · ' +
+          this.statusText = '测量中 ' + result.done + '/' + result.total + ' 次 · ' +
             rowLabel + '-' + columnLabel + ' N/A（绑核失败）';
         } else {
-          this.statusText = '测量中 ' + result.done + '/' + result.total + ' · ' +
+          this.statusText = '测量中 ' + result.done + '/' + result.total + ' 次 · ' +
             rowLabel + '-' + columnLabel + ' ' + result.latency.toFixed(1) +
             ' ns · 用时 ' + this.elapsedSeconds().toFixed(1) + ' s';
         }
@@ -730,7 +730,9 @@ struct Index {
     this.caption = '最终结果 · 双向独立 · ns/op';
     const naPairs: number = this.countNaPairs();
     const elapsed: string = this.elapsedSeconds().toFixed(2);
-    let summary: string = '完成 · ' + this.totalPairs + ' 个线程对';
+    // totalPairs counts pair measurements (two passes), not distinct pairs;
+    // the completion line names the thread pairs, so compute n*(n-1).
+    let summary: string = '完成 · ' + this.n * (this.n - 1) + ' 个线程对（每对 2 遍）';
     if (naPairs > 0) {
       summary += ' · ' + naPairs + ' 个 N/A（绑核失败）';
     }
@@ -749,10 +751,11 @@ struct Index {
     this.caption = '已停止 · 部分结果';
     const naPairs: number = this.countNaPairs();
     if (naPairs > 0) {
-      this.statusText = '已停止 · 完成 ' + this.donePairs + '/' + this.totalPairs +
-        ' 个线程对 · ' + naPairs + ' 个 N/A';
+      this.statusText = '已停止 · 已完成 ' + this.donePairs + '/' + this.totalPairs +
+        ' 次测量（每对 2 遍）· ' + naPairs + ' 个 N/A';
     } else {
-      this.statusText = '已停止 · 完成 ' + this.donePairs + '/' + this.totalPairs + ' 个线程对';
+      this.statusText = '已停止 · 已完成 ' + this.donePairs + '/' + this.totalPairs +
+        ' 次测量（每对 2 遍）';
     }
     this.savedMessage = ' ';
   }
@@ -1149,7 +1152,7 @@ struct Index {
           .letterSpacing(this.isCompact() ? 0 : 1)
           .layoutWeight(1)
         Blank()
-        Text(this.donePairs + '/' + Math.max(0, this.totalPairs))
+        Text(this.donePairs + '/' + Math.max(0, this.totalPairs) + ' 次')
           .fontSize(11.5)
           .fontColor(this.textTertiary())
       }
