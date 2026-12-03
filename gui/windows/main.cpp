@@ -1017,17 +1017,17 @@ std::wstring BuildStatusText() {
                 const std::wstring ns = NsText(g_app.lastNs);
                 const std::wstring value =
                     (ns == L"N/A") ? ns : (ns + L" ns");
-                return Fmt(L"测量中 %d/%d · T%d↔T%d %s · 用时 %.1f s",
+                return Fmt(L"测量中 %d/%d 次 · T%d↔T%d %s · 用时 %.1f s",
                            g_app.pairsDone, g_app.pairsTotal, g_app.lastI,
                            g_app.lastJ, value.c_str(), g_app.elapsed);
             }
-            return Fmt(L"测量中 0/%d · 用时 %.1f s", g_app.pairsTotal,
+            return Fmt(L"测量中 0/%d 次 · 用时 %.1f s", g_app.pairsTotal,
                        g_app.elapsed);
         case Phase::Finished:
             return Fmt(L"完成 · %d 个线程对（每对 2 遍）· 用时 %.1f s",
                        g_app.threads * (g_app.threads - 1), g_app.elapsed);
         case Phase::Stopped:
-            return Fmt(L"已停止 · 完成 %d/%d 个线程对 · 用时 %.1f s",
+            return Fmt(L"已停止 · 已完成 %d/%d 次测量（每对 2 遍）· 用时 %.1f s",
                        g_app.pairsDone, g_app.pairsTotal, g_app.elapsed);
         case Phase::Failed:
             return Fmt(L"出错：%s", g_app.errorText.c_str());
