@@ -2,24 +2,26 @@
 
 [中文](README.md) | English
 
-A multi-platform collection of ports of `CoherencyLatency`, the cache-coherency latency benchmark from [MicroBenchX v1.0.5](https://github.com/CXWorld/MicroBenchX), with one shared version number across four platforms:
+A multi-platform collection of ports of `CoherencyLatency`, the cache-coherency latency benchmark from [MicroBenchX v1.0.5](https://github.com/CXWorld/MicroBenchX), with one shared version number across four platforms: 1.0.1209.
 
 - **macOS** — macOS 10.7 Lion or later (universal binary for Intel and Apple Silicon), CLI and AppKit GUI
 - **Windows** — Windows Vista SP2 / 7 / 8 / 8.1 / 10 / 11 (x86 / x64 / ARM64), CLI and Win32 GUI
 - **Android** — Android 4.1 (API 16) or later (four ABIs for the CLI build; one universal APK for the GUI build)
-- **HarmonyOS** — HarmonyOS 5.0.0 (API 12) or later (arm64-v8a devices, x86_64 emulator), shipped as an unsigned HAP plus full source
+- **HarmonyOS** — HarmonyOS 5.0.0 (API 12) or later (arm64-v8a devices, x86_64 emulator); install the official build from HUAWEI AppGallery; the source code is in harmonyos/ in this repository
 
-Each platform keeps its own threading, affinity, timing and packaging implementation, but the measurement semantics, matrix layout, CSV format and statistic are identical everywhere. Releases archive build artefacts only; they are not a proof of cross-platform capability. The HarmonyOS build must be signed locally before installation.
+Each platform keeps its own threading, affinity, timing and packaging implementation, but the measurement semantics, matrix layout, CSV format and statistic are identical everywhere. Releases archive build artefacts only; they are not a proof of cross-platform capability. The HarmonyOS build is distributed through HUAWEI AppGallery (https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency); install the official build there. The source code is in harmonyos/ in this repository. A locally built HAP must be signed with the bundled signing guide.
 
 The cross-platform lessons from the HarmonyOS port — verifying the actual landing CPU, reading topology dynamically without a model whitelist, result-driven UI and honest failure labelling — are written up in [移植经验与跨平台落点](docs/移植经验.md) (Chinese).
 
-## Current version: 1.0 (Release v1.0.0)
+## Current version: 1.0.1209 (Release tag v1.0.0)
 
-Latest stable release: [v1.0.0](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0). The CLI, GUI and HarmonyOS builds on all four platforms share version 1.0; `--version` and the About box both report `1.0`.
+Latest stable release: [Release tag v1.0.0](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0), version 1.0.1209. The CLI, GUI and HarmonyOS builds on all four platforms share version 1.0.1209; `--version` and the About box both report `1.0.1209`.
+
+**What is new in 1.0.1209**: diagnostic mode (per-pair timings, discard reasons, CPU frequency readings, exportable diagnostic report); results are saved through the system file picker with “Save a copy” instead of writing to the app-private directory; light/dark switching, immersive status bar and bottom safe area now update immediately; the icon is now an adaptive layered icon; mass `N/A` cells and long runtimes on many SoCs are fixed (per-slot clock gating, soft affinity acceptance, per-direction budget, recovery fallback).
 
 **The one mechanism change in 1.0 is result stability**: the whole matrix is now swept twice and every cell keeps the smaller of the two readings. The statistic is unchanged — it is still the fastest hand-off, not an average.
 
-| Metric (32 threads, 992 cells, repeated runs) | Single pass (0.4 Beta) | Two passes, per-cell minimum (1.0) |
+| Metric (32 threads, 992 cells, repeated runs) | Single pass (0.4 Beta) | Two passes, per-cell minimum (1.0.1209) |
 |---|---|---|
 | Median per-cell relative spread | ≈ 7.0% | ≈ 3.9% (−44%) |
 | Cells with > 20% spread | 17.1% | 9.4% |
@@ -32,7 +34,7 @@ Costs and side effects, stated plainly:
 - Taking the minimum lowers the numbers slightly (median ≈ −1.9%, mean ≈ −4.9%), so results are not fully comparable with 0.4 Beta and earlier. Compare like with like: same version, same parameters.
 - The jumps come from machine-wide state drift (frequency, cluster idle states), not from per-round noise. Adjacent rounds inside one process are milliseconds apart and therefore the same sample; only a second, independent full sweep minutes later samples a different state. That is why the second pass is a complete traversal rather than extra rounds in the same process.
 
-Other current behaviour (finished in 0.4 Beta, still in force in 1.0): the Windows GUI 32-thread matrix no longer produces random `N/A` cells; ARM platforms carry a timer-resolution guard (when the local clock ticks coarser than 10 ns the directional aggregate is skipped and only the window value is kept); x86/x86_64 builds do not split directions — a cell is half a round trip, so both triangles estimate the same quantity; the Android matrix uses the same per-cell heat fill as the other platforms; Windows and macOS hide row/column labels when cells get too small; the HarmonyOS build has been verified on 11 device form factors and supports remote-control navigation; the Android GUI explains why a core pair cannot be pinned.
+Other current behaviour (finished in 0.4 Beta, still in force in 1.0.1209): the Windows GUI 32-thread matrix no longer produces random `N/A` cells; ARM platforms carry a timer-resolution guard (when the local clock ticks coarser than 10 ns the directional aggregate is skipped and only the window value is kept); x86/x86_64 builds do not split directions — a cell is half a round trip, so both triangles estimate the same quantity; the Android matrix uses the same per-cell heat fill as the other platforms; Windows and macOS hide row/column labels when cells get too small; the HarmonyOS build has been verified on 11 device form factors and supports remote-control navigation; the Android GUI explains why a core pair cannot be pinned.
 
 ## System compatibility
 
@@ -40,13 +42,13 @@ None of the downloads requires installing any runtime — copy it over and it ru
 
 | Platform | Release asset | Minimum OS | Supported CPUs / instruction sets |
 |---|---|---|---|
-| macOS | `CoherencyLatency-macOS-v1.0.0.zip` | Intel Mac: macOS 10.7 Lion (2011); Apple Silicon Mac: macOS 11.0 Big Sur (2020) | A single Universal 2 executable containing both x86_64 and arm64 slices (M1/M2/M3/M4), so old Intel and new Apple Silicon Macs need no version picking |
-| macOS (GUI) | `CoherencyLatency-macOS-GUI-v1.0.0.zip` | Intel Mac: macOS 10.10 Yosemite (2014); Apple Silicon Mac: macOS 11.0 | Native AppKit UI in the same Universal 2 binary (x86_64 + arm64), shipped as a double-clickable `.app` plus a standalone executable |
-| Windows | `CoherencyLatency-Windows-v1.0.0.exe` | x86 / x64: Windows Vista SP2 (2009); ARM64: Windows 10 | A single-file launcher that auto-matches x86, x64 and ARM64 payloads; the x86 payload targets the most basic 32-bit instruction set (not even SSE2 required), x64/ARM64 use their architectural baseline |
-| Windows (GUI) | `CoherencyLatency-Windows-GUI-v1.0.0.zip` | x86 / x64: Windows Vista SP2 (2009); ARM64: Windows 10 | Native Win32 UI that follows the system dark mode and accent colour; the same single-file launcher covers x86, x64 and ARM64 |
-| Android (CLI) | `CoherencyLatency-Android-v1.0.0.zip` | Android 4.1 (API 16) | Four standalone executables: arm64-v8a / armeabi-v7a / x86 / x86_64; run from Termux or `adb shell` |
-| Android (GUI) | `CoherencyLatency-Android-UI-v1.0.0.apk` | Android 4.1 (API 16) | One APK containing arm64-v8a, armeabi-v7a, x86 and x86_64 native libraries; versionCode 7; works on phones, tablets, round watches and Android TV |
-| HarmonyOS | `CoherencyLatency-HarmonyOS-v1.0.0.zip` (unsigned HAP) | HarmonyOS 5.0.0 (API 12) | arm64-v8a devices and the x86_64 emulator; phones, foldables, wide foldables, tri-folds, tablets, 2-in-1, TV, round/square watches and car units (11 form factors verified); detects 2–20 logical threads dynamically |
+| macOS | `CoherencyLatency-macOS-v1.0.1209.zip` | Intel Mac: macOS 10.7 Lion (2011); Apple Silicon Mac: macOS 11.0 Big Sur (2020) | A single Universal 2 executable containing both x86_64 and arm64 slices (M1/M2/M3/M4), so old Intel and new Apple Silicon Macs need no version picking |
+| macOS (GUI) | `CoherencyLatency-macOS-GUI-v1.0.1209.zip` | Intel Mac: macOS 10.10 Yosemite (2014); Apple Silicon Mac: macOS 11.0 | Native AppKit UI in the same Universal 2 binary (x86_64 + arm64), shipped as a double-clickable `.app` plus a standalone executable |
+| Windows | `CoherencyLatency-Windows-v1.0.1209.exe` | x86 / x64: Windows Vista SP2 (2009); ARM64: Windows 10 | A single-file launcher that auto-matches x86, x64 and ARM64 payloads; the x86 payload targets the most basic 32-bit instruction set (not even SSE2 required), x64/ARM64 use their architectural baseline |
+| Windows (GUI) | `CoherencyLatency-Windows-GUI-v1.0.1209.zip` | x86 / x64: Windows Vista SP2 (2009); ARM64: Windows 10 | Native Win32 UI that follows the system dark mode and accent colour; the same single-file launcher covers x86, x64 and ARM64 |
+| Android (CLI) | `CoherencyLatency-Android-v1.0.1209.zip` | Android 4.1 (API 16) | Four standalone executables: arm64-v8a / armeabi-v7a / x86 / x86_64; run from Termux or `adb shell` |
+| Android (GUI) | `CoherencyLatency-Android-UI-v1.0.1209.apk` | Android 4.1 (API 16) | One APK containing arm64-v8a, armeabi-v7a, x86 and x86_64 native libraries; versionCode 9; works on phones, tablets, round watches and Android TV |
+| HarmonyOS | Install from HUAWEI AppGallery (source in `harmonyos/`) | HarmonyOS 5.0.0 (API 12) | arm64-v8a devices and the x86_64 emulator; phones, foldables, wide foldables, tri-folds, tablets, 2-in-1, TV, round/square watches and car units (11 form factors verified); detects 2–20 logical threads dynamically |
 
 Notes:
 
@@ -55,8 +57,8 @@ Notes:
 - **How old systems are supported.** The macOS build avoids newer C++ runtime symbols and resolves the 10.10+ QoS API at runtime via `dlsym` (skipped on older systems). The Windows build links `SUBSYSTEM 6.0` and the CRT statically.
 - **On ARM64 Windows** the launcher itself (x86) runs through the built-in emulation layer, while the embedded ARM64 payload executes natively.
 - **Architecture-adaptive, no version picking.** One file covers two macOS architectures; one file covers three Windows architectures. `--version` and `--list` confirm that the program starts correctly on your machine.
-- **HarmonyOS must be signed locally.** The release contains an unsigned HAP and full source; debug certificates/profiles are bound to device UDIDs and cannot be shared. Signing steps are in the bundled `自行签名说明.md`.
-- **HarmonyOS compatibility boundary.** Verified on nova 12 Ultra (ADA-AL10U, Kirin 9000SL, 9 threads / 6 physical cores, HarmonyOS 7.0.0.111 / API 26). API 12+ arm64 devices usually install, but whether the vendor scheduler allows pinning must be confirmed on the device — pairs that cannot be pinned show `N/A`. HarmonyOS 4.x and earlier are Android-based - use the Android build (APK or CLI) there. HarmonyOS NEXT is arm64-v8a only: there is no 32-bit ABI, and this package ships arm64-v8a for devices plus x86_64 for the emulator. Untested newer models still need on-device confirmation of pinning.
+- **HarmonyOS is distributed via AppGallery.** Install the official build from HUAWEI AppGallery (https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency); the source code is in harmonyos/ in this repository. A locally built HAP must be signed with the bundled signing guide.
+- **HarmonyOS compatibility boundary.** Verified on nova 12 Ultra (ADA-AL10U, Kirin 9010L, 9 threads / 6 physical cores, HarmonyOS 7.0.0.111 / API 26). API 12+ arm64 devices usually install, but whether the vendor scheduler allows pinning must be confirmed on the device — pairs that cannot be pinned show `N/A`. HarmonyOS 4.x and earlier are Android-based - use the Android build (APK or CLI) there. HarmonyOS NEXT is arm64-v8a only: there is no 32-bit ABI, and this package ships arm64-v8a for devices plus x86_64 for the emulator. Untested newer models still need on-device confirmation of pinning.
 
 > This is an unofficial port and is not affiliated with, or endorsed by, CapFrameX or CXWorld.
 
@@ -64,18 +66,18 @@ Notes:
 
 ## Download
 
-Latest release: [v1.0.0](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0) — one version number across macOS / Windows / Android / HarmonyOS, eight product assets plus `SHA256SUMS.txt`.
+Latest release: 1.0.1209 (Release tag [v1.0.0](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0)) — one version number across macOS / Windows / Android / HarmonyOS, seven product downloads plus `SHA256SUMS.txt` (HarmonyOS is installed from HUAWEI AppGallery).
 
-| Platform | Release asset |
+| Platform | How to get it |
 |---|---|
-| macOS | [CoherencyLatency-macOS-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-macOS-v1.0.0.zip) |
-| macOS (GUI) | [CoherencyLatency-macOS-GUI-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-macOS-GUI-v1.0.0.zip) |
-| Windows | [CoherencyLatency-Windows-v1.0.0.exe](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Windows-v1.0.0.exe) |
-| Windows (GUI) | [CoherencyLatency-Windows-GUI-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Windows-GUI-v1.0.0.zip) |
-| Android (CLI) | [CoherencyLatency-Android-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Android-v1.0.0.zip) |
-| Android (GUI) | [CoherencyLatency-Android-UI-v1.0.0.apk](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Android-UI-v1.0.0.apk) |
-| HarmonyOS | [CoherencyLatency-HarmonyOS-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-HarmonyOS-v1.0.0.zip) |
-| All products | [CoherencyLatency-QuanBuChengPin-v1.0.0.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-QuanBuChengPin-v1.0.0.zip) |
+| macOS | [CoherencyLatency-macOS-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-macOS-v1.0.1209.zip) |
+| macOS (GUI) | [CoherencyLatency-macOS-GUI-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-macOS-GUI-v1.0.1209.zip) |
+| Windows | [CoherencyLatency-Windows-v1.0.1209.exe](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Windows-v1.0.1209.exe) |
+| Windows (GUI) | [CoherencyLatency-Windows-GUI-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Windows-GUI-v1.0.1209.zip) |
+| Android (CLI) | [CoherencyLatency-Android-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Android-v1.0.1209.zip) |
+| Android (GUI) | [CoherencyLatency-Android-UI-v1.0.1209.apk](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Android-UI-v1.0.1209.apk) |
+| HarmonyOS | [Install from HUAWEI AppGallery](https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency) (source in [harmonyos/](harmonyos/)) |
+| All products | [CoherencyLatency-QuanBuChengPin-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-QuanBuChengPin-v1.0.1209.zip) |
 
 The macOS download is a zip containing a native executable. If Gatekeeper blocks the first launch, right-click the file and choose **Open**, or run `xattr -dr com.apple.quarantine CoherencyLatency`.
 
@@ -83,7 +85,7 @@ The Windows download is a single `.exe`: it runs the native payload matching the
 
 The Android CLI build is a zip with four ABI executables for Termux or `adb shell`; the GUI build is a single APK for phones, tablets, round watches and Android TV. Both support Android 4.1 (API 16) and later.
 
-The HarmonyOS download is a zip containing an unsigned HAP, full source, the manual and a signing guide. An unsigned HAP cannot be installed directly; sign it first with DevEco Studio or `hap-sign-tool`.
+The HarmonyOS build is installed from HUAWEI AppGallery (https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency); the source code is in harmonyos/ in this repository. A locally built HAP must be signed with DevEco Studio or `hap-sign-tool` before installation.
 
 Windows and macOS additionally get a **GUI build**: the same measurement core with an interface written natively for each system (Win32 controls and the system accent colour on Windows, AppKit controls on macOS). The window is compact and vertical by default; Start measures every logical thread, the matrix is heat-coloured by latency, and the CSV is saved automatically to Documents/CoherencyLatency. Details: [中文 GUI 手册](docs/GUI-使用说明.md) / [PDF](docs/GUI-使用说明.pdf).
 
@@ -107,7 +109,7 @@ This is a port, not a small patch. The benchmark idea, the `bounce` / `owned` mo
 | CPU affinity | Windows thread affinity | `SetThreadAffinityMask` plus a `GetCurrentProcessorNumber` check on Windows; `sched_setaffinity` plus a `sched_getcpu` check on Android; `sched_setaffinity` plus `sched_getcpu` on HarmonyOS, showing `N/A` when pinning fails; best-effort QoS hints on macOS |
 | Threads | Two new threads per run | Two threads per pair, reused across runs |
 | Matrix memory | O(n² × runs) sample buffer | O(n²) matrix, online minimum, stack-allocated cache-line cells |
-| Statistic | Fastest run per pair | Fastest run per pair, plus the whole-matrix two-pass minimum added in 1.0 |
+| Statistic | Fastest run per pair | Fastest run per pair, plus the whole-matrix two-pass minimum added in 1.0.1209 |
 | Build | Visual Studio solution | CMake for macOS, MSVC batch scripts for Windows, NDK r21e clang scripts for Android, DevEco Studio / hvigor for HarmonyOS |
 
 ## What this port adds
@@ -118,11 +120,11 @@ This is a port, not a small patch. The benchmark idea, the `bounce` / `owned` mo
 
 **Native Android port.** The CLI build is cross-compiled with NDK r21e into four ABIs (arm64-v8a, armeabi-v7a, x86, x86_64), with 32-bit builds targeting Android 4.1 (API 16); the GUI build is one APK carrying all four native libraries and adapting to phones, tablets, round watches and Android TV. Android also pins with `sched_setaffinity` and verifies with `sched_getcpu`, reporting `N/A` when a pair cannot be pinned.
 
-**Native HarmonyOS port.** The measurement core is a C++ NAPI module and the UI is ArkTS. At startup it probes pinnable logical threads and builds a dynamic 2–20 N×N matrix; SMT, cluster and top-performance cores are read from sysfs without a model whitelist; pairs that fail to pin or that migrate during measurement show `N/A`. The release ships an unsigned HAP and full source, to be signed locally.
+**Native HarmonyOS port.** The measurement core is a C++ NAPI module and the UI is ArkTS. At startup it probes pinnable logical threads and builds a dynamic 2–20 N×N matrix; SMT, cluster and top-performance cores are read from sysfs without a model whitelist; pairs that fail to pin or that migrate during measurement show `N/A`. The official build is distributed through HUAWEI AppGallery (https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency); the source code is in harmonyos/ in this repository, and locally built HAPs must be signed with the bundled signing guide.
 
 **Fixed minimum statistic.** The original source contains a stray semicolon in the minimum-selection loop, which makes the reported value the last run instead of the fastest one. This port takes the minimum across all runs.
 
-**Stability mechanism (new in 1.0).** The whole matrix is swept twice and each cell keeps the smaller value, which suppresses run-to-run jumps. The change lives in the matrix orchestration layer and does not alter how a single pair is sampled or reduced.
+**Stability mechanism (new in 1.0.1209).** The whole matrix is swept twice and each cell keeps the smaller value, which suppresses run-to-run jumps. The change lives in the matrix orchestration layer and does not alter how a single pair is sampled or reduced.
 
 **Lower runtime overhead.** Each core pair creates two threads once and reuses them for every run through a per-round start gate, so thread creation and destruction stay out of the measurement. Timing uses integer high-resolution clocks (`QueryPerformanceCounter` on Windows, `mach_absolute_time` on macOS) instead of millisecond `ftime`.
 

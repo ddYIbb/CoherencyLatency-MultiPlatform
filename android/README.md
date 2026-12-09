@@ -4,14 +4,14 @@
 提供命令行与 APK 图形界面两种形态。
 
 算法核心（bounce / owned 两种模式、每个核心对多轮取最小值、分号 CSV 输出）与原版一致，
-只把 Windows 的线程 / 亲和性 / 计时层换成 POSIX + bionic 实现。1.0 起两种形态都是
+只把 Windows 的线程 / 亲和性 / 计时层换成 POSIX + bionic 实现。1.0.1209 起两种形态都是
 **整个矩阵完整跑两遍、逐格取两遍中较小的读数**，每遍仍是完整采样。
 
 - 上游项目：<https://github.com/CXWorld/MicroBenchX>（tag v1.0.5，MIT，Copyright (c) 2021 CapFrameX）
 - 原文件：`source/MicroBenchX.Icl/CoherencyLatency.cpp`
-- 版本：`1.0`（Release v1.0.0；命令行 `--version` 与 APK 都显示 1.0）
-- 成品：命令行版 `CoherencyLatency-Android-v1.0.0.zip`（四个可执行文件）与
-  图形界面版 `CoherencyLatency-Android-UI-v1.0.0.apk`（541,847 B，versionCode 7，`app/` 目录构建）
+- 版本：`1.0.1209`（Release 1.0.1209；命令行 `--version` 与 APK 都显示 1.0.1209）
+- 成品：命令行版 `CoherencyLatency-Android-v1.0.1209.zip`（四个可执行文件）与
+  图形界面版 `CoherencyLatency-Android-UI-v1.0.1209.apk`（545,943 B，versionCode 9，`app/` 目录构建）
 - 系统下限：**Android 4.1（API 16）**；32 位 ABI 按 API 16 编译，64 位 ABI 按 API 21 编译（bionic 的 64 位 ABI 从 21 起才有）
 
 ## 支持的目标
@@ -26,9 +26,13 @@
 minSdk 16（Android 4.1 Jelly Bean），NDK r21e（clang 9，是最后一个还能编 API 16 的 LTS 版本）。四个产物都是 PIE 可执行文件，
 只依赖 `libc.so` / `libm.so` / `libdl.so`，已用 `-static-libstdc++` 静态链接 C++ 运行库，
 不需要在设备上额外安装任何库，也不需要 root。产物已用 `-s` strip，体积依次为
-289,112 / 161,524 / 304,900 / 322,080 字节（arm64-v8a / armeabi-v7a / x86 / x86_64）。
+293,208 / 161,524 / 304,900 / 330,272 字节（arm64-v8a / armeabi-v7a / x86 / x86_64）。
 
-## 双遍测量（1.0）
+图形界面版 APK 里的 `libclbench.so` 与这里的可执行文件不同：它另依赖系统自带的 `liblog.so`（Android 日志库），
+所有设备都自带，用户不需要做任何额外操作。
+
+
+## 双遍测量（1.0.1209）
 
 - 整个 n×n 矩阵完整跑两遍，每一遍都是完整采样：每对 `--iterations` 次操作 × `--runs` 轮。
 - 逐格取两遍中**较小**的读数。每对的统计量仍是「最快的一次传递」（峰值基准），
@@ -37,14 +41,14 @@ minSdk 16（Android 4.1 Jelly Bean），NDK r21e（clang 9，是最后一个还�
   离散度超过 20% 的格子从 17.1% 降到 9.4%；最差格从 938% 降到 139%。
 - 代价：耗时约为单遍的 2 倍。1,000,000 次 × 3 轮的采样量下，32 线程全矩阵单遍约 6.6 分钟、双遍约 13.2 分钟。
   命令行版 `--runs` 默认 10，采样量更大，耗时会按轮数相应放大；`--runs` 只改每遍内部的轮数，不改遍数。
-- 副作用：逐格取小会让读数整体略降（中位数约 −1.9%、均值约 −4.9%），因此 1.0 的数据与 0.4 Beta 及更早版本不完全可比。
+- 副作用：逐格取小会让读数整体略降（中位数约 −1.9%、均值约 −4.9%），因此 1.0.1209 的数据与 0.4 Beta 及更早版本不完全可比。
 - 运行中随时可以按 `Ctrl+C`（APK 上点「停止」）中断，已测到的格子保留。
 
 ## 图形界面版 APK（app/）
 
 `app/` 是同一测量核心的 Android GUI 封装：JNI 层 `jni/clbench_jni.cpp` 复用 bounce/owned、线程复用和 O(n²) 矩阵，
 并在原生层同样跑两遍、逐格取小（进度在两遍之间单调递增），Java 层只负责固定参数、进度回调和矩阵显示。
-成品 `CoherencyLatency-Android-UI-v1.0.0.apk`（541,847 B，versionCode 7，versionName 1.0，minSdk 16，
+成品 `CoherencyLatency-Android-UI-v1.0.1209.apk`（545,943 B，versionCode 9，versionName 1.0.1209，minSdk 16，
 内含 arm64-v8a / armeabi-v7a / x86 / x86_64 四个 `libclbench.so`）。
 
 - 固定默认参数：全部逻辑核心、1,000,000 次、3 轮、Bounce；界面不提供修改入口；
@@ -53,8 +57,8 @@ minSdk 16（Android 4.1 Jelly Bean），NDK r21e（clang 9，是最后一个还�
 - 完成后自动保存 CSV 到 `getExternalFilesDir(null)/results/`，`导出 CSV…` 走系统 SAF 手动保存；
 - 不申请任何权限（包括网络权限），不需要 root。
 
-**多形态适配。** 同一份 APK（versionCode 7，541,847 B，SHA-256
-`81ad0a43e874dc4eb811728b21a65df8df53a596ad948f8f57ec022ae493e6f5`）在四种形态下自动切换布局：
+**多形态适配。** 同一份 APK（versionCode 9，545,943 B，SHA-256
+`5f4c9584e52b4e71e43a756124bc38055119459774a76c3b2ab53d591eeb41c9`）在四种形态下自动切换布局：
 
 | 形态 | 判定 | 布局 |
 | --- | --- | --- |
@@ -76,7 +80,7 @@ python build_apk.py
 
 脚本依次编译四个 ABI 的 `.so`（每个都 strip；64 位切片按 16 KB 页面对齐）、生成图标、aapt2 编译资源、
 javac + d8 生成 dex（`--min-api 16`）、打包、zipalign 对齐、apksigner 调试证书签名，
-最终输出到 `../CoherencyLatency-Android-UI-v1.0.0.apk`。
+最终输出到 `../CoherencyLatency-Android-UI-v1.0.1209.apk`。
 用户说明见 `docs/APK使用说明.md`（也有 `.html` / `.pdf`，含界面截图）。
 
 ## 命令行构建
@@ -109,7 +113,7 @@ python build_cli.py          # 一次编完四个 ABI
 python make-android-zip.py
 ```
 
-会生成带 Unix 权限位（四个 ELF 为 0755、文档为 0644）的 `CoherencyLatency-Android-v1.0.0.zip`。
+会生成带 Unix 权限位（四个 ELF 为 0755、文档为 0644）的 `CoherencyLatency-Android-v1.0.1209.zip`。
 `build/SHA256SUMS` 由 `tools/gen_cli_sums.py` 生成；发布页另附覆盖全部资产的 `SHA256SUMS.txt`。
 
 ## 安装到设备
@@ -154,7 +158,7 @@ adb shell "cd /data/local/tmp && ./cl -y --cpus 2 -i 100000 -r 2"
     --no-affinity    关闭亲和性请求
     --list           只打印 CPU 信息
 -h, --help           帮助
-    --version        版本（当前为 1.0）
+    --version        版本（当前为 1.0.1209）
 ```
 
 CSV 格式与原版 v1.0.5 完全一致：分号分隔，首列 `Core i`，对角线 `x`，数值 6 位有效数字（`%.6g`）。
