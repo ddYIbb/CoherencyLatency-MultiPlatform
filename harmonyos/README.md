@@ -1,10 +1,10 @@
 # CoherencyLatency HarmonyOS 版
 
-**状态：** 已在 HarmonyOS 真机（nova 12 Ultra 星耀版 / ADA-AL10U，HarmonyOS 7.0.0.111 / API 26）跑通，版本 1.0.1209（源码工程 versionCode 1000303）；并在直板手机 / 折叠屏 / 阔折叠 / 三折叠 / 平板 / 2in1 / 电视 / 圆形手表 / 方形手表 / 车机共 11 类设备形态上完成适配验证。  
+**状态：** 已在 HarmonyOS 真机（nova 12 Ultra 星耀版 / ADA-AL10U，HarmonyOS 7.0.0.111 / API 26）跑通，版本 1.0.1209（源码工程 versionCode 1000305）；并在直板手机 / 折叠屏 / 阔折叠 / 三折叠 / 平板 / 2in1 / 电视 / 圆形手表 / 方形手表 / 车机共 11 类设备形态上完成适配验证。  
 **获取方式：** 正式版请到华为应用市场安装 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency；源码见本仓库 `harmonyos/` 目录。  
 **许可：** MIT，基于 CapFrameX 的 [MicroBenchX v1.0.5](https://github.com/CXWorld/MicroBenchX)。
 
-本目录是 `CoherencyLatency` 的鸿蒙原生移植：测量核心用 C++ 写成 NAPI 原生模块，界面用 ArkTS 编写。它测量一条缓存行在两个逻辑线程之间往返一次需要多少纳秒（ns），输出 N×N 线程对矩阵和分号分隔的 CSV。
+本目录是 `CoherencyLatency` 的鸿蒙原生移植：测量核心用 C++ 写成 NAPI 原生模块，界面用 ArkTS 编写。它测量一条缓存行在两个逻辑线程之间往返一次需要多少纳秒（ns），输出 N×N 线程对矩阵和分号分隔的 CSV。本目录源码与 1.0.1209（versionCode 1000305）提审包一致，含诊断模式与问题反馈。
 
 ## 1. 功能与设计
 

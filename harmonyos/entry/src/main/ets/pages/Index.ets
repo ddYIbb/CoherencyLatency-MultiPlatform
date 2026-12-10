@@ -1,9 +1,10 @@
-import { pasteboard } from '@kit.BasicServicesKit';
+import { pasteboard, batteryInfo, thermal } from '@kit.BasicServicesKit';
 import { deviceInfo as sysDeviceInfo } from '@kit.BasicServicesKit';
-import { window, display, LengthMetrics, ColorMetrics } from '@kit.ArkUI';
+import { window, display, LengthMetrics, ColorMetrics, promptAction } from '@kit.ArkUI';
+import { i18n } from '@kit.LocalizationKit';
 import { displaySync } from '@kit.ArkGraphics2D';
-import { fileIo as fs } from '@kit.CoreFileKit';
-import { common } from '@kit.AbilityKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { common, ConfigurationConstant, bundleManager } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import {
   version as benchVersion,
@@ -15,12 +16,23 @@ import {
   abort as benchAbort,
   probeThreads as benchProbeThreads,
   coreTopology as benchCoreTopology,
+  diagEnable as benchDiagEnable,
+  diagReport as benchDiagReport,
+  benchDiagSetAppInfo,
+  benchQuality,
   PollResult
 } from 'libclbench.so';
 
 const DEFAULT_ITERATIONS: number = 1000000;
 const DEFAULT_RUNS: number = 3;
 const POLL_INTERVAL_MS: number = 120;
+/** P10-D：诊断模式下测量期的环境采样间隔（5 s），只走 UI 定时器，不进原生计时窗口。 */
+const DIAG_SAMPLE_INTERVAL_MS: number = 5000;
+
+/** 反馈邮箱：与「隐私说明」公示的是同一个地址。应用不联网，只由用户手动用邮件发送。 */
+const FEEDBACK_EMAIL: string = 'ddyibb@163.com';
+/** 诊断文件顶层 schema 由原生库输出（cl-diag-3 起），这里不再改写；原值只记进 env.nativeSchema。env 段版本见下。 */
+const ENV_SCHEMA: string = 'cl-env-1';
 
 const BACKGROUND: string = '#F4F6F9';
 const CARD: string = '#FFFFFF';
@@ -39,6 +51,33 @@ const STATE_FINISHED: number = 2;
 const STATE_ABORTED: number = 3;
 const STATE_FAILED: number = 4;
 
+/** benchQuality() 返回的 JSON：C++ 现版键名为 quality_flags/quality_note，兼容旧的 flags/note。 */
+interface QualityReport {
+  quality_flags?: number;
+  quality_note?: string;
+  flags?: number;
+  note?: string;
+}
+
+/** P10-D：测量期的一次 batteryInfo 采样（tMs 相对本轮开始）。 */
+interface DiagEnvSample {
+  tMs: number;
+  temperatureC: number | null;
+  batterySOC: number | null;
+  chargingStatus: number | null;
+  pluggedType: number | null;
+}
+
+/** P10-D：env.samplesSummary，温度区间与充电状态变化次数。 */
+interface DiagEnvSamplesSummary {
+  count: number;
+  minTempC: number | null;
+  maxTempC: number | null;
+  startTempC: number | null;
+  endTempC: number | null;
+  chargingChanges: number;
+}
+
 @Entry
 @Component
 struct Index {
@@ -55,12 +94,22 @@ struct Index {
   @State private statusText: string = '就绪';
   @State private caption: string = '线程延迟矩阵 · ns/op';
   @State private savedMessage: string = ' ';
+  /** 诊断模式：开启后原生侧逐格记录明细，测试略慢，但可导出离线定位用的报告。 */
+  @State private diagMode: boolean = false;
+  /** 结果质量提示（benchQuality 解析所得），空串表示不显示。 */
+  @State private qualityText: string = '';
   @State private hasResult: boolean = false;
   @State private versionText: string = '';
   @State private physicalCount: number = 0;
   @State private smtText: string = '';
   @State private hasSmt: boolean = false;
   @State private darkMode: boolean = false;
+  /** 系统颜色模式：0 深色 / 1 浅色 / -1 未设置。EntryAbility 写入 AppStorage，前台切换即时生效。 */
+  @StorageLink('clColorMode') @Watch('onColorModeChanged') private systemColorMode: number = -1;
+  /** 状态栏高度（vp）：沉浸式下内容下移，背景仍铺满整屏。 */
+  @State private statusBarHeight: number = 0;
+  /** 底部手势条/导航条高度（vp）。 */
+  @State private navBarHeight: number = 0;
   /** 关于 / 开源许可 / 隐私说明 弹层：0 关闭，1 关于，2 许可，3 隐私 */
   @State private aboutDlg: number = 0;
   @State private showFullLicense: boolean = false;
@@ -68,6 +117,8 @@ struct Index {
   @State private framePulse: number = 0;
   /** 当前窗口宽度（vp）。单屏/双屏保持单列，三屏或平板/2in1 自动切双列。 */
   @State private viewWidth: number = 360;
+  /** 当前窗口高度（vp）：关于弹层按可用高度自适应，避免卡片超出屏幕。 */
+  @State private viewHeight: number = 0;
   /** 电视：遥控器 D-pad 焦点导航 + 焦点描边。 */
   @State private tvMode: boolean = false;
   @State private roundScreen: boolean = true;
@@ -80,6 +131,12 @@ struct Index {
   private statsValid: boolean = false;
 
   private timerId: number = -1;
+  /** P10-D：本轮测量期采到的环境样本；诊断关闭时保持空数组。 */
+  private diagSamples: DiagEnvSample[] = [];
+  /** P10-D：采样是否正在进行（仅诊断模式且已开始本轮测量）。 */
+  private diagSampling: boolean = false;
+  private diagSampleTimer: number = -1;
+  private diagSampleStartMs: number = 0;
   private resizeTimer: number = -1;
   /** 小屏（手表）点开始后自动滚到矩阵，省掉一次手动滑动。 */
   private scroller: Scroller = new Scroller();
@@ -106,8 +163,16 @@ struct Index {
       this.roundScreen = true;
     }
     this.readDevice();
-    this.versionText = benchVersion();
+    // 页头版本号以安装包 versionName 为准（1.0.1209）；native version() 是硬编码的 "1.0"，仅在取不到时兜底。
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      const installVersion: string | null = this.textOrNull(info.versionName);
+      this.versionText = installVersion !== null ? installVersion : benchVersion();
+    } catch (error) {
+      this.versionText = benchVersion();
+    }
     this.applySystemTheme();
+    this.applyWindowInsets();
     // A 9x9 run takes tens of seconds and a 20x20 run takes minutes.  If the
     // display sleeps mid-run the platform parks cores and rewrites thread
     // placement, which is exactly when pins start failing and cells turn into
@@ -129,6 +194,10 @@ struct Index {
       list.push('csv');
       list.push('save');
     }
+    if (!this.running) {
+      list.push('diagmode');
+      list.push('diag');
+    }
     if (list.length === 0) {
       list.push('start');
     }
@@ -144,6 +213,12 @@ struct Index {
     }
     if (key === 'csv') {
       return 'btn_csv';
+    }
+    if (key === 'diagmode') {
+      return 'btn_diagmode';
+    }
+    if (key === 'diag') {
+      return 'btn_diag';
     }
     return 'btn_save';
   }
@@ -182,7 +257,11 @@ struct Index {
     } else if (this.focusKey === 'csv' && this.hasResult && !this.running) {
       this.copyCsv();
     } else if (this.focusKey === 'save' && this.hasResult && !this.running) {
-      this.exportAgain();
+      this.exportAgain().catch((error: BusinessError) => {
+        this.savedMessage = '保存失败：' + error.message;
+      });
+    } else if (this.focusKey === 'diagmode' && !this.running) {
+      this.diagMode = !this.diagMode;
     }
   }
 
@@ -209,6 +288,7 @@ struct Index {
 
   onPageShow(): void {
     this.applySystemTheme();
+    this.applyWindowInsets();
     if (this.tvMode) {
       this.focusKey = 'start';
       setTimeout(() => {
@@ -217,14 +297,35 @@ struct Index {
     }
   }
 
+  /** @StorageLink 变化时由 @Watch 调起，配合 EntryAbility.onConfigurationUpdate 实现前台即时切换。 */
+  private onColorModeChanged(): void {
+    this.darkMode = this.systemColorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+  }
+
   private applySystemTheme(): void {
     try {
       const context = getContext(this) as common.UIAbilityContext;
-      // resourceManager.ColorMode.COLOR_MODE_DARK === 0
-      const mode: number = context.resourceManager.getConfigurationSync().colorMode as number;
-      this.darkMode = mode === 0;
+      // UIAbilityContext.config 由框架随系统配置刷新：0 深色 / 1 浅色。
+      const mode: number = context.config.colorMode as number;
+      this.systemColorMode = mode;
+      this.darkMode = mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     } catch (error) {
       this.darkMode = false;
+    }
+  }
+
+  /** 沉浸式布局下读取系统栏避让区，顶部/底部按真实高度留白，避免内容被状态栏或手势条遮挡。 */
+  private applyWindowInsets(): void {
+    try {
+      window.getLastWindow(getContext(this)).then((win: window.Window) => {
+        const area: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+        this.statusBarHeight = px2vp(area.topRect.height);
+        this.navBarHeight = px2vp(area.bottomRect.height);
+        console.info('[CL] inset top=' + this.statusBarHeight + ' bottom=' + this.navBarHeight);
+      }).catch((error: BusinessError) => {
+        console.warn('[CL] getWindowAvoidArea failed: ' + error.message);
+      });
+    } catch (error) {
     }
   }
 
@@ -252,6 +353,9 @@ struct Index {
   // -------------------------------------------------------------------------
 
   private aboutTitle(): string {
+    if (this.aboutDlg === 4) {
+      return '问题反馈';
+    }
     if (this.aboutDlg === 2) {
       return this.getString('about_license_title');
     }
@@ -487,7 +591,7 @@ struct Index {
         (compactAvailable - this.matrixLabelWidth() - (this.n - 1) * this.matrixCellGap()) / Math.max(1, this.n));
       return this.roundScreen ? Math.max(20, Math.min(30, compactComputed)) : Math.max(24, Math.min(38, compactComputed));
     }
-    const available: number = wide ? 640 : 332;
+    const available: number = wide ? this.wideMatrixAvailable() : 332;
     const label: number = this.matrixLabelWidth();
     const gap: number = this.matrixCellGap();
     const computed: number = Math.floor(
@@ -516,6 +620,8 @@ struct Index {
       return 46;
     }
     // 宽屏时把 4~8 线程矩阵放大到卡片可用宽度，避免中间只占一小块。
+    // 高屏（isWideTall）上 4~6 线程的宽度上限再放宽一档：格子会随可用高度一起长高，
+    // 宽度若仍卡在 120 vp 就会变成又高又窄的竖条。矮宽屏保持原上限，逐像素不变。
     if (this.n === 8) {
       return Math.min(78, Math.max(56, computed));
     }
@@ -523,9 +629,52 @@ struct Index {
       return Math.min(90, Math.max(60, computed));
     }
     if (this.n >= 6) {
-      return Math.min(100, Math.max(64, computed));
+      return Math.min(this.isWideTall() ? 200 : 100, Math.max(64, computed));
     }
-    return Math.min(120, Math.max(60, computed));
+    return Math.min(this.isWideTall() ? 210 : 120, Math.max(60, computed));
+  }
+
+  // ---------------------------------------------------------------- 宽屏密度
+  // 平板 / 2in1 的可用高度远大于手机：2880x1920（密度 2）有 960 vp 可排布，而改前
+  // 4~6 线程格子固定 56 vp、正文字号 11.5~13 vp，内容只到 585 vp，下面 40% 是纯背景。
+  // 下面这些 helper 只被 isWideTall() 分支使用；窄屏 / 手表 / TV，以及「宽但矮」
+  // （横屏手机，viewHeight < 640）走的仍是原来的常量，输出逐像素不变。
+  // tvMode（TV / 车机）自带遥控器焦点版式，即使 4K 大屏也不放大，保持原密度。
+  private isWideTall(): boolean {
+    return this.isWide() && this.viewHeight >= 640 && !this.tvMode;
+  }
+
+  private clampNumber(value: number, min: number, max: number): number {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  /** 宽屏左列最大宽度：矮屏保持 440，高屏放宽到 480 让两列更均衡。 */
+  private wideLeftMax(): number {
+    return this.isWideTall() ? 480 : 440;
+  }
+
+  /** 矩阵卡在宽屏下的可用内容宽度：页面内容宽 - 左列 - 列间距 - 卡片边框与 padding。 */
+  private wideMatrixAvailable(): number {
+    if (!this.isWideTall()) {
+      return 640;
+    }
+    const pageWidth: number = Math.min(this.viewWidth, 1180) - 48;
+    const leftColumn: number = Math.min(this.wideLeftMax(), Math.floor(pageWidth / 3));
+    const padding: number = 2 * (this.isWideTall() ? 14 : (this.n >= 9 ? 8 : 12));
+    return Math.max(332, Math.floor(pageWidth - leftColumn - 24 - 2 - padding));
+  }
+
+  /**
+   * 高屏 4~6 线程格子高度上限：视口高扣掉状态栏 / 导航条 / 页头 / 卡片头尾等固定开销
+   * （实测约 245 vp）后按 n 行等分，再夹在 56~180 vp。矮屏返回 56，与改前一致。
+   */
+  private wideCellHeightCap(): number {
+    if (!this.isWideTall()) {
+      return 56;
+    }
+    const chrome: number = this.statusBarHeight + this.navBarHeight + 206;
+    const budget: number = Math.floor((this.viewHeight - chrome) / Math.max(1, this.n));
+    return this.clampNumber(budget, 56, 180);
   }
 
   private matrixCellHeight(): number {
@@ -533,7 +682,13 @@ struct Index {
       return this.roundScreen ? 22 : 26;
     }
     if (this.isWide() && this.n <= 6) {
-      return 56;
+      if (!this.isWideTall()) {
+        return 56;
+      }
+      // 原来固定 56 vp。高屏按可用高度放大，同时用宽高比封顶（宽 * 0.95），
+      // 保证格子是横向胶囊而不是竖条。
+      const aspectCap: number = Math.floor(this.matrixCellWidth() * 0.95);
+      return Math.max(56, Math.min(this.wideCellHeightCap(), aspectCap));
     }
     if (this.viewWidth >= 600 && this.n <= 6) {
       return 40;
@@ -542,6 +697,11 @@ struct Index {
   }
 
   private matrixFontSize(): number {
+    if (this.isWideTall()) {
+      // 与格子尺寸脱钩的分档在放大后的格子里会显得过小：改为随行高缩放。
+      // 22 vp 时 "N/A" 约 4 字符 * 13 vp = 52 vp，最窄格子 163 vp，仍有余量。
+      return this.clampNumber(this.matrixCellHeight() * 0.30, 9.5, 30);
+    }
     if (this.n >= 17) {
       return 7;
     }
@@ -564,6 +724,9 @@ struct Index {
   }
 
   private matrixHeaderFontSize(): number {
+    if (this.isWideTall()) {
+      return this.clampNumber(this.matrixCellHeight() * 0.20, 10, 14);
+    }
     if (this.n >= 17) {
       return 7.5;
     }
@@ -604,10 +767,17 @@ struct Index {
     this.caption = '实时原始值 · ns/op';
     this.statusText = '准备中…';
     this.hasResult = false;
+    this.qualityText = '';
     this.savedMessage = ' ';
     this.lastCsv = '';
     this.lastCsvName = '';
 
+    // 必须在 start() 之前下发：原生侧据此决定是否记录逐格明细。
+    // 旧版 .so 尚未导出该符号时不能把整次测试拖垮，因此单独兜底。
+    try {
+      benchDiagEnable(this.diagMode);
+    } catch (error) {
+    }
     const code: number = benchStart(coreIds, DEFAULT_ITERATIONS, DEFAULT_RUNS, false, true);
     if (code !== 0) {
       this.statusText = '测试失败：' + this.describeError(code);
@@ -616,6 +786,7 @@ struct Index {
     this.running = true;
     this.startMillis = Date.now();
     this.startTimer();
+    this.startDiagSampling();
     this.startFramePump();
     if (this.isCompact()) {
       // 手表一屏放不下：点开始后自动把矩阵滚进视野。方形表盘屏幕更矮、
@@ -668,7 +839,65 @@ struct Index {
       clearInterval(this.timerId);
       this.timerId = -1;
     }
+    this.stopDiagSampling();
     this.stopFramePump();
+  }
+
+  /**
+   * P10-D：本轮测量开始时重置采样。只有诊断模式才真正起 5 s 定时器；
+   * 定时器走 ArkTS 事件循环，与原生测量线程的计时窗口完全分离。
+   */
+  private startDiagSampling(): void {
+    this.stopDiagSampling();
+    this.diagSamples = [];
+    this.diagSampleStartMs = Date.now();
+    if (!this.diagMode) {
+      return;
+    }
+    this.diagSampling = true;
+    this.captureDiagSample();
+    this.diagSampleTimer = setInterval(() => {
+      this.captureDiagSample();
+    }, DIAG_SAMPLE_INTERVAL_MS);
+  }
+
+  private stopDiagSampling(): void {
+    if (this.diagSampleTimer !== -1) {
+      clearInterval(this.diagSampleTimer);
+      this.diagSampleTimer = -1;
+    }
+    this.diagSampling = false;
+  }
+
+  private captureDiagSample(): void {
+    if (!this.diagSampling) {
+      return;
+    }
+    const tMs: number = Date.now() - this.diagSampleStartMs;
+    let sample: DiagEnvSample = {
+      tMs: tMs,
+      temperatureC: null,
+      batterySOC: null,
+      chargingStatus: null,
+      pluggedType: null
+    };
+    try {
+      const rawTemp: number = batteryInfo.batteryTemperature;
+      const tempC: number | null = Number.isFinite(rawTemp) && rawTemp >= -400 && rawTemp <= 1200
+        ? rawTemp / 10
+        : null;
+      sample = {
+        tMs: tMs,
+        temperatureC: tempC,
+        batterySOC: this.safeNumber(batteryInfo.batterySOC),
+        chargingStatus: this.safeNumber(batteryInfo.chargingStatus),
+        pluggedType: this.safeNumber(batteryInfo.pluggedType)
+      };
+    } catch (error) {
+    }
+    const next: DiagEnvSample[] = this.diagSamples.slice();
+    next.push(sample);
+    this.diagSamples = next;
   }
 
   private pollOnce(): void {
@@ -737,11 +966,12 @@ struct Index {
       summary += ' · ' + naPairs + ' 个 N/A（绑核失败）';
     }
     this.statusText = summary + ' · 用时 ' + elapsed + ' s';
+    this.qualityText = this.qualityHint();
     this.lastCsv = benchCsv();
     this.lastCsvName = 'thread_latencies_' + this.timestamp() + '.csv';
     if (this.lastCsv.length > 0) {
       this.hasResult = true;
-      this.autoSave();
+      this.savedMessage = '结果已生成，尚未保存 · 点「另存一份」选择保存位置（可存到「下载」）';
     }
   }
 
@@ -783,31 +1013,6 @@ struct Index {
   // 导出
   // -------------------------------------------------------------------------
 
-  private resultDirectory(): string {
-    const context = getContext(this) as common.UIAbilityContext;
-    return context.filesDir + '/results';
-  }
-
-  private autoSave(): void {
-    try {
-      const directory: string = this.resultDirectory();
-      if (!fs.accessSync(directory)) {
-        fs.mkdirSync(directory);
-      }
-      const path: string = directory + '/' + this.lastCsvName;
-      const file = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(file.fd, this.lastCsv);
-      } finally {
-        fs.closeSync(file);
-      }
-      this.savedMessage = '已自动保存：' + path;
-    } catch (error) {
-      const failure = error as BusinessError;
-      this.savedMessage = '自动保存失败：' + failure.message;
-    }
-  }
-
   private copyCsv(): void {
     if (this.lastCsv.length === 0) {
       this.savedMessage = '请先完成一次测试';
@@ -821,12 +1026,643 @@ struct Index {
     });
   }
 
-  private exportAgain(): void {
+  private async exportAgain(): Promise<void> {
     if (this.lastCsv.length === 0) {
       this.savedMessage = '请先完成一次测试';
       return;
     }
-    this.autoSave();
+    try {
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = [this.lastCsvName];
+      options.fileSuffixChoices = ['CSV 表格|.csv'];
+      const documentPicker = new picker.DocumentViewPicker(getContext(this) as common.UIAbilityContext);
+      this.savedMessage = '请选择保存位置…';
+      const uris: Array<string> = await documentPicker.save(options);
+      if (uris.length === 0 || uris[0].length === 0) {
+        this.savedMessage = '已取消保存';
+        return;
+      }
+      const uri: string = uris[0];
+      const file = fs.openSync(uri, fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, this.lastCsv);
+      } finally {
+        fs.closeSync(file);
+      }
+      this.savedMessage = '已保存到：' + this.readableSavedPath(uri);
+    } catch (error) {
+      const failure = error as BusinessError;
+      if (failure.code === 13900042) {
+        this.savedMessage = '已取消保存';
+        return;
+      }
+      this.savedMessage = '保存失败：' + failure.message;
+    }
+  }
+
+  // 把 picker 返回的 file://docs URI 换成用户能在文件管理里对得上的位置描述。
+  private readableSavedPath(uri: string): string {
+    let readable: string = uri;
+    if (readable.startsWith('file://docs')) {
+      readable = readable.substring('file://docs'.length);
+    }
+    const name: string = readable.substring(readable.lastIndexOf('/') + 1);
+    let folder: string = '文件管理';
+    if (readable.indexOf('/Download/') >= 0) {
+      folder = '文件管理 > 下载';
+    } else if (readable.indexOf('/Documents/') >= 0) {
+      folder = '文件管理 > 文档';
+    }
+    return folder + '/' + name;
+  }
+
+  /** 解析 benchQuality() 的 JSON：质量标记非 0 时给出一句中文警示，解析失败或为 0 返回空串。 */
+  private qualityHint(): string {
+    let json: string = '';
+    try {
+      json = benchQuality();
+    } catch (error) {
+      return '';
+    }
+    if (json.length === 0) {
+      return '';
+    }
+    try {
+      const parsed: QualityReport = JSON.parse(json) as QualityReport;
+      let flags: number = 0;
+      if (parsed.quality_flags !== undefined) {
+        flags = parsed.quality_flags;
+      } else if (parsed.flags !== undefined) {
+        flags = parsed.flags;
+      }
+      if (flags === 0) {
+        return '';
+      }
+      let note: string = '';
+      if (parsed.quality_note !== undefined) {
+        note = parsed.quality_note;
+      } else if (parsed.note !== undefined) {
+        note = parsed.note;
+      }
+      if (note.length > 0) {
+        return note;
+      }
+      return '本轮结果存在质量告警（标记 ' + flags + '），数值可能偏乐观，建议重测。';
+    } catch (error) {
+      return '';
+    }
+  }
+
+  /** 导出诊断报告：由 DocumentViewPicker 让用户自选位置，未跑过测试也能导出环境快照。 */
+  private async exportDiag(): Promise<void> {
+    try {
+      let json: string = '';
+      // 原生报告里的 version 来自 cpp 常量：导出前先把应用真实版本透传给原生（旧包缺该 NAPI 会抛异常，失败原因写进 env.errors）。
+      const appInfoError: string = this.pushAppInfoToNative();
+      try {
+        json = benchDiagReport();
+      } catch (error) {
+        this.savedMessage = '当前原生库未提供诊断报告，请更新应用后再试';
+        return;
+      }
+      if (json.length === 0) {
+        this.savedMessage = '诊断报告为空';
+        return;
+      }
+      // 在原生 JSON 外层补一节 env（电池 / 温度 / 设备 / 屏幕 / 语言 / 版本）。
+      // 只用字符串拼接，不 JSON.parse 大文件；拼完后整体仍是合法 JSON。
+      json = this.wrapDiagJson(json, appInfoError);
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = ['CoherencyLatency_diag_' + this.timestamp() + '.json'];
+      options.fileSuffixChoices = ['JSON 文件|.json', '文本文件|.txt'];
+      const documentPicker = new picker.DocumentViewPicker(getContext(this) as common.UIAbilityContext);
+      this.savedMessage = '请选择保存位置…';
+      const uris: Array<string> = await documentPicker.save(options);
+      if (uris.length === 0 || uris[0].length === 0) {
+        this.savedMessage = '已取消保存';
+        return;
+      }
+      const file = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, json);
+      } finally {
+        fs.closeSync(file);
+      }
+      this.savedMessage = (this.hasResult
+        ? '诊断报告已保存到：'
+        : '环境快照已保存到（还没跑测试，文件里没有矩阵数据）：') + this.readableSavedPath(uris[0]);
+    } catch (error) {
+      const failure = error as BusinessError;
+      if (failure.code === 13900042) {
+        this.savedMessage = '已取消保存';
+        return;
+      }
+      this.savedMessage = '保存失败：' + failure.message;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 诊断环境补全 + 问题反馈
+  // 原生侧读 /sys 被拒时（thermal 空数组、power 全 null），这里用系统 API 补上；
+  // 全部 try/catch 降级，取不到就写 null，绝不抛，错误收进 env.errors。
+  // -------------------------------------------------------------------------
+
+  private safeText(value: string): string {
+    if (typeof value === 'string') {
+      return value;
+    }
+    return '';
+  }
+
+  private textOrNull(value: string): string | null {
+    const text: string = this.safeText(value);
+    return text.length > 0 ? text : null;
+  }
+
+  private safeNumber(value: number): number | null {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+    return null;
+  }
+
+  private firstNonEmpty(values: string[]): string {
+    let index: number = 0;
+    while (index < values.length) {
+      const value: string = values[index];
+      if (typeof value === 'string' && value.length > 0) {
+        return value;
+      }
+      index += 1;
+    }
+    return 'unknown';
+  }
+
+  private errText(failure: BusinessError): string {
+    try {
+      const message: string = failure.message;
+      if (typeof message === 'string' && message.length > 0) {
+        return message;
+      }
+    } catch (error) {
+      return 'unknown';
+    }
+    return 'unknown';
+  }
+
+  /** 把任意字符串转成 JSON 字符串字面量（含引号），处理 \ " 换行 制表 与控制字符。 */
+  private jsonQuote(value: string): string {
+    let out: string = '"';
+    let index: number = 0;
+    while (index < value.length) {
+      const ch: string = value.charAt(index);
+      if (ch === '"') {
+        out += '\\"';
+      } else if (ch === '\\') {
+        out += '\\\\';
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        out += '\\r';
+      } else if (ch === '\t') {
+        out += '\\t';
+      } else if (ch.charCodeAt(0) < 32) {
+        out += ' ';
+      } else {
+        out += ch;
+      }
+      index += 1;
+    }
+    return out + '"';
+  }
+
+  private jsonStringOrNull(value: string | null): string {
+    if (value === null) {
+      return 'null';
+    }
+    return this.jsonQuote(value);
+  }
+
+  private jsonNumberOrNull(value: number | null): string {
+    if (value === null || !Number.isFinite(value)) {
+      return 'null';
+    }
+    return '' + value;
+  }
+
+  /** 布尔值的 JSON 字面量：null 写 null，不猜默认值。 */
+  private jsonBoolOrNull(value: boolean | null): string {
+    if (value === null) {
+      return 'null';
+    }
+    return value ? 'true' : 'false';
+  }
+
+  /** BatteryChargeState: 0 NONE / 1 ENABLE(充电中) / 2 DISABLE(未充电) / 3 FULL。 */
+  private chargingText(state: number): string {
+    if (state === 1) {
+      return 'charging';
+    }
+    if (state === 2) {
+      return 'discharging';
+    }
+    if (state === 3) {
+      return 'full';
+    }
+    return 'unknown';
+  }
+
+  /** ThermalLevel: 0 COOL / 1 NORMAL / 2 WARM / 3 HOT / 4 OVERHEATED / 5 EMERGENCY。 */
+  private thermalText(level: number): string {
+    if (level === 0) {
+      return 'COOL';
+    }
+    if (level === 1) {
+      return 'NORMAL';
+    }
+    if (level === 2) {
+      return 'WARM';
+    }
+    if (level === 3) {
+      return 'HOT';
+    }
+    if (level === 4) {
+      return 'OVERHEATED';
+    }
+    if (level === 5) {
+      return 'EMERGENCY';
+    }
+    return 'LEVEL_' + level;
+  }
+
+  /** AppStorage 的 clColorMode：0 深色 / 1 浅色 / 其它未设置。 */
+  private colorModeName(): string {
+    if (this.systemColorMode === 0) {
+      return 'dark';
+    }
+    if (this.systemColorMode === 1) {
+      return 'light';
+    }
+    return 'unset';
+  }
+
+  /** env 段：电池 / 温度 / 设备 / 应用版本 / 屏幕 / 语言 / 颜色模式 / 采集错误。 */
+  private buildEnvJson(errors: string[], nativeSchema: string): string {
+    const fields: string[] = [];
+    const nowMs: number = Date.now();
+    fields.push('"schema":' + this.jsonQuote(ENV_SCHEMA));
+    fields.push('"nativeSchema":' + this.jsonStringOrNull(nativeSchema.length > 0 ? nativeSchema : null));
+    fields.push('"exportedAtMs":' + nowMs);
+    let iso: string = '';
+    try {
+      iso = new Date(nowMs).toISOString();
+    } catch (error) {
+      iso = '';
+    }
+    fields.push('"exportedAtIso":' + this.jsonStringOrNull(iso.length > 0 ? iso : null));
+
+    // 电池：原生侧 /sys/class/power_supply/battery 被拒，这里用系统 API 补上。
+    let batteryJson: string = 'null';
+    try {
+      const soc: number = batteryInfo.batterySOC;
+      const state: number = batteryInfo.chargingStatus;
+      const rawTemp: number = batteryInfo.batteryTemperature;
+      const tempC: number | null = Number.isFinite(rawTemp) && rawTemp >= -400 && rawTemp <= 1200
+        ? rawTemp / 10
+        : null;
+      batteryJson = '{"batterySOC":' + this.jsonNumberOrNull(this.safeNumber(soc)) +
+        ',"chargingStatus":' + this.jsonNumberOrNull(this.safeNumber(state)) +
+        ',"chargingText":' + this.jsonStringOrNull(this.safeNumber(state) !== null ? this.chargingText(state) : null) +
+        ',"temperatureC":' + this.jsonNumberOrNull(tempC) +
+        ',"temperatureDeciC":' + this.jsonNumberOrNull(this.safeNumber(rawTemp)) +
+        ',"isBatteryPresent":' + (batteryInfo.isBatteryPresent === true ? 'true' : 'false') +
+        ',"pluggedType":' + this.jsonNumberOrNull(this.safeNumber(batteryInfo.pluggedType)) + '}';
+    } catch (error) {
+      errors.push('batteryInfo: ' + this.errText(error as BusinessError));
+    }
+    fields.push('"batteryInfo":' + batteryJson);
+
+    // 温度等级：原生 thermal 数组在真机上空，这里至少给出系统热等级。
+    let thermalJson: string = 'null';
+    try {
+      const level: number = thermal.getThermalLevel();
+      if (Number.isFinite(level)) {
+        thermalJson = '{"level":' + level + ',"levelText":' + this.jsonQuote(this.thermalText(level)) + '}';
+      } else {
+        errors.push('thermal: level unavailable');
+      }
+    } catch (error) {
+      errors.push('thermal: ' + this.errText(error as BusinessError));
+    }
+    fields.push('"thermal":' + thermalJson);
+
+    // 设备：原生 device.soc 读 /proc/device-tree/compatible 为空，这里补型号与系统版本。
+    let deviceJson: string = 'null';
+    try {
+      const model: string = this.firstNonEmpty([
+        this.safeText(sysDeviceInfo.productModel),
+        this.safeText(sysDeviceInfo.productModelAlias),
+        this.safeText(sysDeviceInfo.marketName),
+        this.safeText(sysDeviceInfo.hardwareModel),
+        this.safeText(sysDeviceInfo.softwareModel)
+      ]);
+      deviceJson = '{"model":' + this.jsonQuote(model) +
+        ',"productModel":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.productModel)) +
+        ',"productModelAlias":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.productModelAlias)) +
+        ',"marketName":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.marketName)) +
+        ',"brand":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.brand)) +
+        ',"manufacture":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.manufacture)) +
+        ',"deviceType":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.deviceType)) +
+        ',"hardwareModel":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.hardwareModel)) +
+        ',"softwareModel":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.softwareModel)) +
+        ',"osFullName":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.osFullName)) +
+        ',"displayVersion":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.displayVersion)) +
+        ',"distributionOSVersion":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.distributionOSVersion)) +
+        ',"sdkApiVersion":' + this.jsonNumberOrNull(this.safeNumber(sysDeviceInfo.sdkApiVersion)) +
+        ',"abiList":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.abiList)) +
+        ',"chipType":' + this.jsonStringOrNull(this.textOrNull(sysDeviceInfo.chipType)) + '}';
+    } catch (error) {
+      errors.push('deviceInfo: ' + this.errText(error as BusinessError));
+    }
+    fields.push('"deviceInfo":' + deviceJson);
+
+    // 应用版本：ApplicationInfo 没有 versionName，用 bundleManager 取；debug 是构建类型。
+    let appJson: string = 'null';
+    try {
+      const abilityContext: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+      let bundleName: string | null = this.textOrNull(abilityContext.applicationInfo.name);
+      let versionName: string | null = null;
+      let versionCode: number | null = null;
+      let debug: boolean | null = null;
+      try {
+        // P10-A：DEFAULT 不填充 appInfo，必须带 WITH_APPLICATION 才能读到构建类型。
+        const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION);
+        versionName = this.textOrNull(info.versionName);
+        versionCode = this.safeNumber(info.versionCode);
+        if (bundleName === null) {
+          bundleName = this.textOrNull(info.name);
+        }
+        // 构建类型：info.appInfo.debug 取不到就写 null，不编造。
+        try {
+          const debugValue: boolean | undefined = info.appInfo.debug;
+          debug = debugValue === true ? true : (debugValue === false ? false : null);
+        } catch (error) {
+          debug = null;
+        }
+      } catch (error) {
+        errors.push('bundleInfo: ' + this.errText(error as BusinessError));
+      }
+      appJson = '{"bundleName":' + this.jsonStringOrNull(bundleName) +
+        ',"versionName":' + this.jsonStringOrNull(versionName) +
+        ',"versionCode":' + this.jsonNumberOrNull(versionCode) +
+        ',"debug":' + this.jsonBoolOrNull(debug) + '}';
+    } catch (error) {
+      errors.push('app: ' + this.errText(error as BusinessError));
+    }
+    fields.push('"app":' + appJson);
+
+    let displayJson: string = 'null';
+    try {
+      const info = display.getDefaultDisplaySync();
+      displayJson = '{"width":' + this.jsonNumberOrNull(this.safeNumber(info.width)) +
+        ',"height":' + this.jsonNumberOrNull(this.safeNumber(info.height)) +
+        ',"densityDPI":' + this.jsonNumberOrNull(this.safeNumber(info.densityDPI)) +
+        ',"refreshRate":' + this.jsonNumberOrNull(this.safeNumber(info.refreshRate)) +
+        ',"rotation":' + this.jsonNumberOrNull(this.safeNumber(info.rotation)) + '}';
+    } catch (error) {
+      errors.push('display: ' + this.errText(error as BusinessError));
+    }
+    fields.push('"display":' + displayJson);
+
+    let localeJson: string = 'null';
+    try {
+      localeJson = '{"language":' + this.jsonStringOrNull(this.textOrNull(i18n.System.getSystemLanguage())) +
+        ',"region":' + this.jsonStringOrNull(this.textOrNull(i18n.System.getSystemRegion())) + '}';
+    } catch (error) {
+      errors.push('locale: ' + this.errText(error as BusinessError));
+    }
+    fields.push('"locale":' + localeJson);
+
+    fields.push('"colorMode":' + this.jsonQuote(this.colorModeName()));
+    fields.push('"diagModeOn":' + (this.diagMode ? 'true' : 'false'));
+    // P10-D：诊断关闭时强制空数组与 sampling=false；开启时导出本轮样本与摘要。
+    fields.push('"samples":' + this.diagSamplesJson());
+    fields.push('"samplesSummary":' + this.diagSamplesSummaryJson());
+    fields.push('"sampling":' + (this.diagMode && this.diagSamples.length > 0 ? 'true' : 'false'));
+    fields.push('"hasResult":' + (this.hasResult ? 'true' : 'false'));
+    fields.push('"matrixN":' + this.n);
+    fields.push('"errors":[' + errors.map((item: string): string => this.jsonQuote(item)).join(',') + ']');
+    return '{' + fields.join(',') + '}';
+  }
+
+  /** P10-D：导出本轮采样；诊断关闭或没有样本时恒为 []。 */
+  private diagSamplesJson(): string {
+    if (!this.diagMode || this.diagSamples.length === 0) {
+      return '[]';
+    }
+    const parts: string[] = [];
+    for (let index = 0; index < this.diagSamples.length; ++index) {
+      const sample: DiagEnvSample = this.diagSamples[index];
+      parts.push('{"tMs":' + sample.tMs +
+        ',"temperatureC":' + this.jsonNumberOrNull(sample.temperatureC) +
+        ',"batterySOC":' + this.jsonNumberOrNull(sample.batterySOC) +
+        ',"chargingStatus":' + this.jsonNumberOrNull(sample.chargingStatus) +
+        ',"pluggedType":' + this.jsonNumberOrNull(sample.pluggedType) + '}');
+    }
+    return '[' + parts.join(',') + ']';
+  }
+
+  /** P10-D：从同批样本算摘要，温度只统计非 null 的采样。 */
+  private diagSamplesSummaryJson(): string {
+    const samples: DiagEnvSample[] = this.diagMode ? this.diagSamples : [];
+    const count: number = samples.length;
+    let minTempC: number | null = null;
+    let maxTempC: number | null = null;
+    let startTempC: number | null = null;
+    let endTempC: number | null = null;
+    let chargingChanges: number = 0;
+    let previousCharging: number | null = null;
+    for (let index = 0; index < samples.length; ++index) {
+      const sample: DiagEnvSample = samples[index];
+      if (sample.temperatureC !== null) {
+        if (startTempC === null) {
+          startTempC = sample.temperatureC;
+        }
+        endTempC = sample.temperatureC;
+        if (minTempC === null || sample.temperatureC < minTempC) {
+          minTempC = sample.temperatureC;
+        }
+        if (maxTempC === null || sample.temperatureC > maxTempC) {
+          maxTempC = sample.temperatureC;
+        }
+      }
+      if (sample.chargingStatus !== null) {
+        if (previousCharging !== null && sample.chargingStatus !== previousCharging) {
+          chargingChanges += 1;
+        }
+        previousCharging = sample.chargingStatus;
+      }
+    }
+    return '{"count":' + count +
+      ',"minTempC":' + this.jsonNumberOrNull(minTempC) +
+      ',"maxTempC":' + this.jsonNumberOrNull(maxTempC) +
+      ',"startTempC":' + this.jsonNumberOrNull(startTempC) +
+      ',"endTempC":' + this.jsonNumberOrNull(endTempC) +
+      ',"chargingChanges":' + chargingChanges + '}';
+  }
+
+  /**
+   * 把应用版本名/版本号透传给原生诊断报告，替代 cpp 里硬编码的 version。
+   * 具名导入直接调用 benchDiagSetAppInfo；旧包缺这个 NAPI 时会抛异常，catch 后返回说明，
+   * 由调用方写进 env.errors——导出本身不能因此失败。返回空串表示成功。
+   */
+  private pushAppInfoToNative(): string {
+    let versionName: string | null = null;
+    let versionCode: number | null = null;
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      versionName = this.textOrNull(info.versionName);
+      versionCode = this.safeNumber(info.versionCode);
+    } catch (error) {
+      return 'appInfo: ' + this.errText(error as BusinessError);
+    }
+    if (versionName === null || versionCode === null) {
+      return 'appInfo: versionName/versionCode unavailable';
+    }
+    try {
+      benchDiagSetAppInfo(versionName, versionCode);
+      return '';
+    } catch (error) {
+      return 'appInfo: benchDiagSetAppInfo failed: ' + this.errText(error as BusinessError);
+    }
+  }
+
+  /**
+   * 扫描整串判断是否为配平的 JSON 对象：字符串态内忽略括号、处理反斜杠转义，O(n) 一遍，不用正则。
+   * 以下情况一律判失败：深度跌到负数、收尾深度不为 0、字符串未闭合、有尾随内容、首字符不是 {。
+   */
+  private isBalancedJsonObject(text: string): boolean {
+    let depth: number = 0;
+    let inString: boolean = false;
+    let escaped: boolean = false;
+    let closedAt: number = -1;
+    let index: number = 0;
+    while (index < text.length) {
+      const ch: string = text.charAt(index);
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+      } else if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth < 0) {
+          return false;
+        }
+        if (depth === 0) {
+          closedAt = index;
+        }
+      }
+      index += 1;
+    }
+    if (inString || escaped || depth !== 0 || closedAt < 0 || text.charAt(0) !== '{') {
+      return false;
+    }
+    let tail: number = closedAt + 1;
+    while (tail < text.length) {
+      const rest: string = text.charAt(tail);
+      if (rest !== ' ' && rest !== '\t' && rest !== '\n' && rest !== '\r') {
+        return false;
+      }
+      tail += 1;
+    }
+    return true;
+  }
+
+  /**
+   * 给原生诊断 JSON 追加 env 段：只做字符串拼接（不 parse 大文件），顶层 schema 原样保留。
+   * 先整串扫一遍确认括号配平，再把 ,"env":{...} 插到最后一个 } 之前；其余字节不动。
+   * 配平失败（native 输出被截断/损坏）不硬拼：输出 cl-diag-error 兜底 JSON，保证文件永远能 json.load。
+   */
+  private wrapDiagJson(native: string, appInfoError: string): string {
+    const errors: string[] = [];
+    if (appInfoError.length > 0) {
+      errors.push(appInfoError);
+    }
+    const body: string = native.trim();
+    let nativeSchema: string = '';
+    const schemaPattern = new RegExp('"schema"\\s*:\\s*"([^"]*)"');
+    const schemaHit = schemaPattern.exec(body);
+    if (schemaHit !== null && schemaHit.length > 1) {
+      nativeSchema = schemaHit[1];
+    }
+    if (nativeSchema.length === 0) {
+      errors.push('native: schema field missing or unreadable');
+    }
+    if (!this.isBalancedJsonObject(body)) {
+      errors.push('native: unbalanced JSON (bracket/quote scan failed); wrote cl-diag-error fallback');
+      const fallbackEnv: string = this.buildEnvJson(errors, nativeSchema);
+      const head: string = native.substring(0, 200);
+      const tail: string = native.substring(Math.max(0, native.length - 200));
+      return '{"schema":"cl-diag-error","reason":"native-unbalanced","nativeBytes":' + native.length +
+        ',"nativeHead":' + this.jsonQuote(head) +
+        ',"nativeTail":' + this.jsonQuote(tail) +
+        ',"env":' + fallbackEnv + '}';
+    }
+    const env: string = this.buildEnvJson(errors, nativeSchema);
+    // 插入点取原始串里最后一个 }（判定用去空白副本，输出保留原始字节，其余一概不动）。
+    const cut: number = native.lastIndexOf('}');
+    return native.substring(0, cut) + ',"env":' + env + native.substring(cut);
+  }
+
+  /** 反馈邮件模板：只填事实字段，报告 JSON 里已有的环境信息不重复抄。 */
+  private mailTemplate(): string {
+    return '【CoherencyLatency 反馈】\n' +
+      '设备型号：\n' +
+      '系统版本：\n' +
+      '应用版本：\n' +
+      '\n' +
+      '问题现象：\n' +
+      '复现步骤：\n' +
+      ' 1. \n' +
+      ' 2. \n' +
+      ' 3. \n' +
+      '\n' +
+      '是否插电：\n' +
+      '是否发热：\n' +
+      '\n' +
+      '（导出的 JSON 已作为附件：env 段含型号 / 系统 / 版本 / 电池 / 屏幕，run 段含本轮矩阵数据。）';
+  }
+
+  private toast(message: string): void {
+    try {
+      promptAction.showToast({ message: message, duration: 2000 });
+    } catch (error) {
+      this.savedMessage = message;
+    }
+  }
+
+  private copyText(text: string, okText: string): void {
+    if (text.length === 0) {
+      return;
+    }
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.toast(okText);
+      }).catch((error: BusinessError) => {
+        this.toast('复制失败：' + this.errText(error));
+      });
+    } catch (error) {
+      this.toast('复制失败：' + this.errText(error as BusinessError));
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -971,6 +1807,11 @@ struct Index {
     return this.darkMode ? '#2F4A7D' : '#BFD3FE';
   }
 
+  /** 质量告警文字色（浅色深红 / 深色亮红），保持深浅色体系。 */
+  private warnColor(): string {
+    return this.darkMode ? '#F97066' : '#B42318';
+  }
+
   private lineColor(): string {
     return this.darkMode ? '#333941' : '#E4E7EC';
   }
@@ -1077,7 +1918,7 @@ struct Index {
   @Builder
   private sectionTitle(label: string) {
     Text(label)
-      .fontSize(12)
+      .fontSize(this.isWideTall() ? 12.5 : 12)
       .fontWeight(FontWeight.Medium)
       .fontColor(this.textTertiary())
       .letterSpacing(1)
@@ -1089,7 +1930,7 @@ struct Index {
     Column() {
       this.sectionTitle('设备信息')
       Text(this.logicalCores + ' 个逻辑线程 · ' + this.cacheLine + ' B 缓存行 · ' + this.abi)
-        .fontSize(this.isCompact() ? 11.5 : 13)
+        .fontSize(this.isCompact() ? 11.5 : (this.isWideTall() ? 13.5 : 13))
         .fontColor(this.textSecondary())
         .fontFamily('monospace')
         .textAlign(TextAlign.Start)
@@ -1097,7 +1938,7 @@ struct Index {
       if (this.physicalCount > 0) {
         Text('物理核 ' + this.physicalCount + ' 个' + (this.hasSmt ?
           ' · 同核超线程：' + this.smtText : ''))
-          .fontSize(this.isCompact() ? 10 : 11.5)
+          .fontSize(this.isCompact() ? 10 : (this.isWideTall() ? 12.5 : 11.5))
           .fontColor(this.textSecondary())
           .textAlign(TextAlign.Start)
           .margin({ top: 6 })
@@ -1106,28 +1947,28 @@ struct Index {
       if (this.n < this.logicalCores) {
         Text('可稳定绑定 ' + this.n + ' 个线程，另有 ' +
           (this.logicalCores - this.n) + ' 个线程未纳入矩阵（系统限制）')
-          .fontSize(this.isCompact() ? 10 : 11.5)
+          .fontSize(this.isCompact() ? 10 : (this.isWideTall() ? 12.5 : 11.5))
           .fontColor(this.textTertiary())
           .textAlign(TextAlign.Start)
           .margin({ top: 6 })
           .width('100%')
       }
       if (this.hasSmt) {
-        Text('测量对象：' + this.coreLabel() + ' 共 ' + this.n + ' 个逻辑线程；同核两个线程之间的延迟通常约 30 ns')
-          .fontSize(this.isCompact() ? 10 : 11.5)
+        Text('测量对象：' + this.coreLabel() + ' 共 ' + this.n + ' 个逻辑线程；同核两个线程之间的延迟通常约 25 ns（22–28 ns）')
+          .fontSize(this.isCompact() ? 10 : (this.isWideTall() ? 12.5 : 11.5))
           .fontColor(this.textTertiary())
           .textAlign(TextAlign.Start)
           .margin({ top: 6 })
           .width('100%')
       }
       Text('固定参数：' + this.n + ' 个逻辑线程 · 1,000,000 次 · 3 轮 · Bounce')
-        .fontSize(this.isCompact() ? 10 : 11.5)
+        .fontSize(this.isCompact() ? 10 : (this.isWideTall() ? 12.5 : 11.5))
         .fontColor(this.textTertiary())
         .textAlign(TextAlign.Start)
         .margin({ top: 6 })
         .width('100%')
       Text(this.versionText)
-        .fontSize(this.isCompact() ? 9.5 : 11)
+        .fontSize(this.isCompact() ? 9.5 : (this.isWideTall() ? 11.5 : 11))
         .fontColor(this.textTertiary())
         .textAlign(TextAlign.Start)
         .margin({ top: 4 })
@@ -1146,7 +1987,7 @@ struct Index {
     Column() {
       Row() {
         Text(this.isCompact() ? '最终结果 · ns/op' : this.caption)
-          .fontSize(this.isCompact() ? 10.5 : 12)
+          .fontSize(this.isCompact() ? 10.5 : (this.isWideTall() ? 13 : 12))
           .fontWeight(FontWeight.Medium)
           .fontColor(this.textTertiary())
           .letterSpacing(this.isCompact() ? 0 : 1)
@@ -1238,7 +2079,7 @@ struct Index {
           .width('100%')
       }
       if (this.hasSmt) {
-        Text('带 * 的线程互为同核超线程（' + this.smtText + '）；这些格子通常约 30 ns')
+        Text('带 * 的线程互为同核超线程（' + this.smtText + '）；这些格子通常约 25 ns（22–28 ns）')
           .fontSize(11)
           .fontColor(this.textTertiary())
           .margin({ top: 6 })
@@ -1246,7 +2087,8 @@ struct Index {
       }
     }
     .alignItems(HorizontalAlign.Start)
-    .padding(this.isCompact() ? (this.roundScreen ? 8 : 10) : (this.n >= 9 ? 8 : 12))
+    .padding(this.isCompact() ? (this.roundScreen ? 8 : 10) :
+      (this.isWideTall() ? 14 : (this.n >= 9 ? 8 : 12)))
     .width('100%')
     .backgroundColor(this.cardColor())
     .borderRadius(this.isCompact() ? 10 : 14)
@@ -1261,13 +2103,13 @@ struct Index {
   @Builder
   private pageHeader() {
     Text('CoherencyLatency')
-      .fontSize(this.isCompact() ? (this.roundScreen ? 19 : 17) : 27)
+      .fontSize(this.isCompact() ? (this.roundScreen ? 19 : 17) : (this.isWideTall() ? 28.5 : 27))
       .fontWeight(FontWeight.Bold)
       .fontColor(this.textPrimary())
       .textAlign(this.isCompact() ? TextAlign.Center : TextAlign.Start)
       .width('100%')
     Text(this.isCompact() && this.roundScreen ? '缓存一致性延迟测试' : '缓存一致性延迟测试 · HarmonyOS 原生版')
-      .fontSize(this.isCompact() ? (this.roundScreen ? 10 : 9.5) : 13)
+      .fontSize(this.isCompact() ? (this.roundScreen ? 10 : 9.5) : (this.isWideTall() ? 14 : 13))
       .fontColor(this.textSecondary())
       .textAlign(this.isCompact() ? TextAlign.Center : TextAlign.Start)
       .margin({ top: 2 })
@@ -1351,6 +2193,15 @@ struct Index {
       .margin({ top: this.isCompact() ? 6 : 8 })
       .width('100%')
 
+    if (this.qualityText.length > 0) {
+      Text('⚠ ' + this.qualityText)
+        .fontSize(11.5)
+        .fontColor(this.warnColor())
+        .textAlign(TextAlign.Start)
+        .margin({ top: 6 })
+        .width('100%')
+    }
+
     if (this.tvMode) {
       Text('遥控器：方向键移动焦点 · OK 键确认')
         .fontSize(11.5)
@@ -1364,7 +2215,7 @@ struct Index {
   private exportSection() {
     Row() {
       Button('复制 CSV')
-        .fontSize(15)
+        .fontSize(this.isWideTall() ? 17 : 15)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.accentColor())
         .backgroundColor(this.cardColor())
@@ -1383,7 +2234,7 @@ struct Index {
         })
 
       Button('另存一份')
-        .fontSize(15)
+        .fontSize(this.isWideTall() ? 17 : 15)
         .fontWeight(FontWeight.Bold)
         .fontColor(this.accentDark())
         .backgroundColor(this.cardColor())
@@ -1399,20 +2250,81 @@ struct Index {
         .enabled(this.hasResult && !this.running)
         .opacity(this.hasResult && !this.running ? 1 : 0.5)
         .onClick(() => {
-          this.exportAgain();
+          this.exportAgain().catch((error: BusinessError) => {
+            this.savedMessage = '保存失败：' + error.message;
+          });
         })
     }
     .width('100%')
     .margin({ top: 12 })
 
+    Row() {
+      Button(this.diagMode ? '诊断模式 · 已开启' : '诊断模式 · 已关闭')
+        .fontSize(this.isWideTall() ? 17 : 15)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.diagMode ? '#FFFFFF' : this.accentDark())
+        .backgroundColor(this.diagMode ? this.accentColor() : this.cardColor())
+        .borderRadius(12)
+        .border({
+          width: this.tvMode && this.focusKey === 'diagmode' ? 3 : (this.diagMode ? 0 : 1),
+          color: this.tvMode && this.focusKey === 'diagmode' ? '#FFFFFF' : this.accentBorder()
+        })
+        .height(this.btnHeight())
+        .layoutWeight(1)
+        .id('btn_diagmode')
+        .focusable(this.tvMode)
+        .focusBox({ strokeWidth: LengthMetrics.vp(3), strokeColor: ColorMetrics.numeric(0xFFFFFFFF), margin: LengthMetrics.vp(4) })
+        .onFocus(() => { this.focusKey = 'diagmode'; })
+        .enabled(!this.running)
+        .opacity(this.running ? 0.5 : 1)
+        .animation({ duration: 180, curve: Curve.EaseInOut })
+        .onClick(() => {
+          if (!this.running) {
+            this.diagMode = !this.diagMode;
+          }
+        })
+
+      Button(this.hasResult ? '导出诊断报告' : '导出环境快照')
+        .fontSize(this.isWideTall() ? 17 : 15)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(this.accentDark())
+        .backgroundColor(this.cardColor())
+        .borderRadius(12)
+        .border({ width: this.tvMode && this.focusKey === 'diag' ? 3 : 1, color: this.tvMode && this.focusKey === 'diag' ? '#FFFFFF' : this.accentBorder() })
+        .height(this.btnHeight())
+        .layoutWeight(1)
+        .margin({ left: 10 })
+        .id('btn_diag')
+        .focusable(this.tvMode)
+        .focusBox({ strokeWidth: LengthMetrics.vp(3), strokeColor: ColorMetrics.numeric(0xFFFFFFFF), margin: LengthMetrics.vp(4) })
+        .onFocus(() => { this.focusKey = 'diag'; })
+        .enabled(!this.running)
+        .opacity(this.running ? 0.5 : 1)
+        .onClick(() => {
+          this.exportDiag().catch((error: BusinessError) => {
+            this.savedMessage = '保存失败：' + error.message;
+          });
+        })
+    }
+    .width('100%')
+    .margin({ top: 10 })
+
+    Text(this.hasResult
+      ? '诊断模式开启后记录逐格明细，测试会略慢；跑完可导出报告发给开发者定位问题。'
+      : '还没跑测试，导出的只是设备与环境快照（型号 / 系统 / 版本 / 电池 / 屏幕 / 语言），不含矩阵数据；建议先跑一轮再导出，报告更完整。')
+      .fontSize(this.isWideTall() ? 12.5 : 11.5)
+      .fontColor(this.textTertiary())
+      .margin({ top: 6 })
+      .width('100%')
+
     Text(this.savedMessage)
-      .fontSize(11.5)
+      .fontSize(this.isWideTall() ? 12.5 : 11.5)
       .fontColor(this.textTertiary())
       .margin({ top: 6 })
       .width('100%')
 
     Text('数值是每次原子操作的往返延迟，越低越好。导出后可导入表格软件。')
-      .fontSize(11.5)
+      .fontSize(this.isWideTall() ? 12.5 : 11.5)
       .fontColor(this.textTertiary())
       .margin({ top: 18 })
       .width('100%')
@@ -1422,33 +2334,172 @@ struct Index {
   private footerSection() {
     Row() {
       Text('关于')
-        .fontSize(12)
+        .fontSize(this.isWideTall() ? 13 : 12)
         .fontColor(this.textSecondary())
         .focusable(this.tvMode)
         .focusBox({ strokeWidth: LengthMetrics.vp(2), strokeColor: ColorMetrics.numeric(0xFFFFFFFF), margin: LengthMetrics.vp(2) })
         .onClick(() => {
           this.aboutDlg = 1;
         })
-      Text('·').fontSize(12).fontColor(this.textTertiary()).margin({ left: 8, right: 8 })
+      Text('·').fontSize(this.isWideTall() ? 13 : 12).fontColor(this.textTertiary()).margin({ left: 6, right: 6 })
       Text('开源许可')
-        .fontSize(12)
+        .fontSize(this.isWideTall() ? 13 : 12)
         .fontColor(this.textSecondary())
         .onClick(() => {
           this.showFullLicense = false;
           this.aboutDlg = 2;
         })
-      Text('·').fontSize(12).fontColor(this.textTertiary()).margin({ left: 8, right: 8 })
+      Text('·').fontSize(this.isWideTall() ? 13 : 12).fontColor(this.textTertiary()).margin({ left: 6, right: 6 })
       Text('隐私说明')
-        .fontSize(12)
+        .fontSize(this.isWideTall() ? 13 : 12)
         .fontColor(this.textSecondary())
         .onClick(() => {
           this.aboutDlg = 3;
         })
+      Text('·').fontSize(this.isWideTall() ? 13 : 12).fontColor(this.textTertiary()).margin({ left: 6, right: 6 })
+      Text('问题反馈')
+        .fontSize(this.isWideTall() ? 13 : 12)
+        .fontColor(this.textSecondary())
+        .focusable(this.tvMode)
+        .focusBox({ strokeWidth: LengthMetrics.vp(2), strokeColor: ColorMetrics.numeric(0xFFFFFFFF), margin: LengthMetrics.vp(2) })
+        .onClick(() => {
+          this.showFullLicense = false;
+          this.aboutDlg = 4;
+        })
     }
     .width('100%')
-    .margin({ top: 14 })
+    .alignItems(VerticalAlign.Center)
+    .margin({ top: 10 })
 
-    if (this.aboutDlg > 0) {
+  }
+
+  /** 问题反馈正文：步骤说明 + 可复制邮箱 + 直接导出 + 可复制邮件模板，复用现有覆盖层与 exportDiag。 */
+  @Builder
+  private feedbackBody() {
+    Column() {
+      Text('三步提交：')
+        .fontSize(12.5)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.textPrimary())
+        .width('100%')
+
+      Text('① 点下面的「导出诊断报告」，把 JSON 存到你能找到的位置（跑过测试的话建议顺手导出 CSV 表格）。')
+        .fontSize(12.5)
+        .fontColor(this.textPrimary())
+        .lineHeight(20)
+        .margin({ top: 6 })
+        .width('100%')
+
+      Text('② 用邮件客户端把导出的文件当附件，发到下面这个邮箱。')
+        .fontSize(12.5)
+        .fontColor(this.textPrimary())
+        .lineHeight(20)
+        .margin({ top: 6 })
+        .width('100%')
+
+      Text('③ 主题建议：[CoherencyLatency] 设备型号 + 问题简述；正文可直接粘贴下面的模板。')
+        .fontSize(12.5)
+        .fontColor(this.textPrimary())
+        .lineHeight(20)
+        .margin({ top: 6 })
+        .width('100%')
+
+      Row() {
+        Text(FEEDBACK_EMAIL)
+          .id('txt_mail')
+          .fontSize(13)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.accentDark())
+          .copyOption(CopyOptions.LocalDevice)
+          .layoutWeight(1)
+        Button('复制邮箱')
+          .id('btn_copy_mail')
+          .fontSize(12.5)
+          .height(34)
+          .margin({ left: 8 })
+          .onClick(() => {
+            this.copyText(FEEDBACK_EMAIL, '邮箱已复制');
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+      .margin({ top: 10 })
+      .padding(10)
+      .backgroundColor(this.darkMode ? '#1F2329' : '#F7F8FA')
+      .borderRadius(8)
+
+      Button('导出诊断报告')
+        .id('btn_feedback_export')
+        .fontSize(14)
+        .fontWeight(FontWeight.Medium)
+        .width('100%')
+        .height(42)
+        .margin({ top: 12 })
+        .enabled(!this.running)
+        .opacity(this.running ? 0.5 : 1)
+        .onClick(() => {
+          this.exportDiag().catch((error: BusinessError) => {
+            this.savedMessage = '保存失败：' + error.message;
+          });
+        })
+
+      Text('邮件模板（长按可选中复制，或点下面的按钮）')
+        .fontSize(12)
+        .fontColor(this.textTertiary())
+        .margin({ top: 14 })
+        .width('100%')
+
+      Text(this.mailTemplate())
+        .id('txt_mail_template')
+        .fontSize(12.5)
+        .fontColor(this.textPrimary())
+        .lineHeight(20)
+        .copyOption(CopyOptions.LocalDevice)
+        .width('100%')
+        .padding(10)
+        .backgroundColor(this.darkMode ? '#1F2329' : '#F7F8FA')
+        .borderRadius(8)
+        .margin({ top: 6 })
+
+      Button('复制模板')
+        .id('btn_copy_template')
+        .fontSize(12.5)
+        .height(36)
+        .margin({ top: 8 })
+        .onClick(() => {
+          this.copyText(this.mailTemplate(), '模板已复制');
+        })
+
+      Text('隐私：本应用不联网、不会自动上传。报告只在你点导出时写到你自选的位置，发不发、发给谁由你决定。')
+        .fontSize(12)
+        .fontColor(this.textTertiary())
+        .lineHeight(18)
+        .margin({ top: 14 })
+        .width('100%')
+
+      Text('没跑过测试也能导出：这时文件里是设备与环境快照（型号 / 系统 / 版本 / 电池 / 屏幕 / 语言），没有矩阵数据；先跑一轮再导出，报告更完整。')
+        .fontSize(12)
+        .fontColor(this.textTertiary())
+        .lineHeight(18)
+        .margin({ top: 8 })
+        .width('100%')
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  /** 关于 / 开源许可 / 隐私说明 / 问题反馈：全屏遮罩 + 居中卡片，脱离文档流，开关不改变正文布局。 */
+  @Builder
+  private aboutOverlay() {
+    Stack() {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
+        .onClick(() => {
+          this.aboutDlg = 0;
+          this.showFullLicense = false;
+        })
       Column() {
         Text(this.aboutTitle())
           .fontSize(16)
@@ -1457,36 +2508,43 @@ struct Index {
           .width('100%')
         Scroll() {
           Column() {
-            Text(this.aboutDlg === 2 && !this.showFullLicense ?
-              this.aboutBody().split('\n\n').slice(0, 1).join('\n\n') + '\n\n' +
-              'Copyright (c) 2021 CapFrameX\n\n' +
-              '本应用基于 MicroBenchX（MIT 许可）修改，许可全文见下。' : this.aboutBody())
-              .fontSize(12.5)
-              .fontColor(this.textPrimary())
-              .lineHeight(20)
-              .copyOption(CopyOptions.LocalDevice)
-              .width('100%')
-            if (this.aboutDlg === 2 && !this.showFullLicense) {
-              Button('展开许可全文')
-                .fontSize(13)
-                .height(36)
-                .margin({ top: 12 })
-                .onClick(() => {
-                  this.showFullLicense = true;
-                })
+            if (this.aboutDlg === 4) {
+              this.feedbackBody()
+            } else {
+              Text(this.aboutDlg === 2 && !this.showFullLicense ?
+                this.aboutBody().split('\n\n').slice(0, 1).join('\n\n') + '\n\n' +
+                'Copyright (c) 2021 CapFrameX\n\n' +
+                '本应用基于 MicroBenchX（MIT 许可）修改，许可全文见下。' : this.aboutBody())
+                .fontSize(12.5)
+                .fontColor(this.textPrimary())
+                .lineHeight(20)
+                .copyOption(CopyOptions.LocalDevice)
+                .width('100%')
+              if (this.aboutDlg === 2 && !this.showFullLicense) {
+                Button('展开许可全文')
+                  .fontSize(13)
+                  .height(36)
+                  .margin({ top: 12 })
+                  .onClick(() => {
+                    this.showFullLicense = true;
+                  })
+              }
             }
           }
           .alignItems(HorizontalAlign.Start)
           .width('100%')
         }
-        .layoutWeight(1)
+        .align(Alignment.Top)
         .width('100%')
+        .constraintSize({ maxHeight: Math.max(120, Math.min(560, this.viewHeight > 0 ? this.viewHeight - 120 : 560) - 132) })
         .margin({ top: 12 })
+        .scrollBar(BarState.Auto)
         Button('关闭')
           .fontSize(14)
           .width('100%')
           .height(42)
           .margin({ top: 12 })
+          .id('btn_dlg_close')
           .onClick(() => {
             this.aboutDlg = 0;
             this.showFullLicense = false;
@@ -1494,13 +2552,16 @@ struct Index {
       }
       .alignItems(HorizontalAlign.Start)
       .padding(20)
-      .width('100%')
-      .height(380)
+      .width(Math.min(560, this.viewWidth - 48))
+      .constraintSize({ maxHeight: Math.min(560, this.viewHeight > 0 ? this.viewHeight - 120 : 560) })
       .backgroundColor(this.cardColor())
       .borderRadius(14)
       .border({ width: 1, color: this.darkMode ? '#2A2E35' : '#E4E7EC' })
-      .margin({ top: 14 })
+      .shadow({ radius: 24, color: '#40000000', offsetY: 8 })
     }
+    .width('100%')
+    .height('100%')
+    .transition(TransitionEffect.OPACITY.animation({ duration: 180 }))
   }
 
   @Builder
@@ -1533,7 +2594,7 @@ struct Index {
         this.footerSection()
       }
       .layoutWeight(1)
-      .constraintSize({ maxWidth: 440 })
+      .constraintSize({ maxWidth: this.wideLeftMax() })
       .alignItems(HorizontalAlign.Start)
 
       Column() {
@@ -1548,34 +2609,44 @@ struct Index {
   }
 
   build() {
-    Row() {
-      Scroll(this.scroller) {
-        Column() {
-          this.pageHeader()
-          if (this.isWide()) {
-            this.wideBody()
-          } else {
-            this.narrowBody()
+    Stack() {
+      Row() {
+        Scroll(this.scroller) {
+          Column() {
+            this.pageHeader()
+            if (this.isWide()) {
+              this.wideBody()
+            } else {
+              this.narrowBody()
+            }
           }
+          .alignItems(HorizontalAlign.Start)
+          .width('100%')
+          .constraintSize({ minHeight: '100%' })
+          .padding({
+            left: this.isCompact() ? this.watchPadding() : (this.isWide() ? 24 : (this.n >= 9 ? 10 : 16)),
+            right: this.isCompact() ? this.watchPadding() : (this.isWide() ? 24 : (this.n >= 9 ? 10 : 16)),
+            top: (this.isCompact() ? (this.roundScreen ? 26 : 14) : 18) + this.statusBarHeight,
+            bottom: (this.isCompact() ? (this.roundScreen ? 30 : 18) : 30) + this.navBarHeight
+          })
         }
-        .alignItems(HorizontalAlign.Start)
         .width('100%')
-        .constraintSize({ minHeight: '100%' })
-        .padding({
-          left: this.isCompact() ? this.watchPadding() : (this.isWide() ? 24 : (this.n >= 9 ? 10 : 16)),
-          right: this.isCompact() ? this.watchPadding() : (this.isWide() ? 24 : (this.n >= 9 ? 10 : 16)),
-          top: this.isCompact() ? (this.roundScreen ? 26 : 14) : 18,
-          bottom: this.isCompact() ? (this.roundScreen ? 30 : 18) : 30
-        })
+        .height('100%')
+        .constraintSize({ maxWidth: this.isWide() ? 1180 : 620 })
+        .scrollBar(BarState.Auto)
       }
       .width('100%')
       .height('100%')
-      .constraintSize({ maxWidth: this.isWide() ? 1180 : 620 })
-      .scrollBar(BarState.Auto)
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor(this.bgColor())
+
+      if (this.aboutDlg > 0) {
+        this.aboutOverlay()
+      }
     }
     .width('100%')
     .height('100%')
-    .justifyContent(FlexAlign.Center)
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     .backgroundColor(this.bgColor())
     .onKeyEvent((event: KeyEvent) => {
       if (this.tvMode && event.type === KeyType.Down) {
@@ -1593,6 +2664,10 @@ struct Index {
           this.viewWidth = this.pendingWidth;
           this.resizeTimer = -1;
         }, 150);
+      }
+      const height: number = Number(newValue.height);
+      if (!Number.isNaN(height) && height > 0) {
+        this.viewHeight = height;
       }
     })
   }

@@ -11,9 +11,11 @@
 #include <qos/qos.h>
 #include <dlfcn.h>
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -261,6 +263,35 @@ int read_sysfs_int_attr(int cpu, const char* name) {
     std::snprintf(path, sizeof(path),
                   "/sys/devices/system/cpu/cpu%d/%s", cpu, name);
     return read_sysfs_int(path);
+}
+
+// Real hot-plug state of one logical CPU.  The presence of the "online" file
+// is not the state: a core that was hot-unplugged keeps its file with a "0" in
+// it, and only cpu0 lacks the attribute (it cannot be unplugged).  Reading the
+// file content is therefore the only way to tell a parked core from a live one;
+// the old check treated every core with a readable file as online, which made
+// the enumeration include hot-plugged-down thread numbers.
+bool cpu_online_state(int cpu) {
+    char path[160] = {};
+    std::snprintf(path, sizeof(path),
+                  "/sys/devices/system/cpu/cpu%d/online", cpu);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return cpu == 0;
+    }
+    char text[64] = {};
+    const ssize_t length = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (length <= 0) {
+        return false;
+    }
+    text[length] = '\0';
+    for (const char* p = text; *p != '\0'; ++p) {
+        if (*p >= '0' && *p <= '9') {
+            return *p != '0';
+        }
+    }
+    return false;
 }
 
 // Diagnostic only: the vendor kernel normally denies cpufreq to app processes,
@@ -584,6 +615,16 @@ struct PinResult {
     char allowed[64] = {};
 };
 
+// P10-B: record the kernel's own affinity readback every time a pin is
+// attempted, not only on the final failure.  The 72/72 null allowedA/B came
+// from this function returning success before the readback line below.
+void pin_record_allowed(PinResult* result) {
+    read_allowed_list(result->allowed, sizeof(result->allowed));
+    if (result->allowed[0] == '\0') {
+        std::snprintf(result->allowed, sizeof(result->allowed), "[-1]");
+    }
+}
+
 // Is the calling thread restricted to exactly one CPU?
 bool mask_is_single_cpu(int cpu_index) {
     cpu_set_t set;
@@ -682,6 +723,7 @@ PinResult pin_current_thread(int mask_cpu, int expected_cpu, int patient_polls =
         if (result.last_errno == 0 && result.actual_cpu >= 0 &&
             landing_matches(result.actual_cpu, expected_cpu, exact)) {
             result.ok = true;
+            pin_record_allowed(&result);
             return result;
         }
     }
@@ -701,12 +743,42 @@ PinResult pin_current_thread(int mask_cpu, int expected_cpu, int patient_polls =
         if (result.last_errno == 0 && result.actual_cpu >= 0 &&
             landing_matches(result.actual_cpu, expected_cpu, exact)) {
             result.ok = true;
+            pin_record_allowed(&result);
             return result;
         }
     }
 
-    read_allowed_list(result.allowed, sizeof(result.allowed));
+    pin_record_allowed(&result);
     return result;
+}
+
+// Pins accepted on the kernel's affinity readback instead of on sampling.  The
+// device log ('WORKER group pin failed ... actual=7') showed sched_setaffinity()
+// returning 0 with the thread already on the right physical core while the
+// 24-sample window still missed min_hits, so a failing sampler was being
+// reported as a failing pin.
+std::atomic<int> g_pin_soft_accepts{0};
+
+// True when the kernel's own readback restricts this thread to CPUs that all
+// belong to the requested physical core.  Affinity readback is authoritative
+// about the restriction; sampling under load is not.
+bool affinity_readback_covers_core(int physical) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(gettid(), sizeof(set), &set) != 0) {
+        return false;
+    }
+    int seen = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set) == 0) {
+            continue;
+        }
+        ++seen;
+        if (read_physical_core_key(cpu) != physical) {
+            return false;
+        }
+    }
+    return seen > 0;
 }
 
 // Pin like the discovery probe: apply the mask once, then let the thread
@@ -722,6 +794,7 @@ PinResult pin_group_verified(int mask_cpu, int physical, int patient_polls,
     constexpr int kSamples = 24;
     int hits = 0;
     int last_cpu = result.actual_cpu;
+    int stable_cpu = -1;
     for (int sample = 0; sample < kSamples; ++sample) {
         for (int spin = 0; spin < 40000; ++spin) {
             spin_pause();
@@ -731,11 +804,47 @@ PinResult pin_group_verified(int mask_cpu, int physical, int patient_polls,
             last_cpu = cpu;
             if (read_physical_core_key(cpu) == physical) {
                 ++hits;
+                stable_cpu = cpu;
             }
         }
     }
-    result.actual_cpu = last_cpu;
-    result.ok = hits >= min_hits;
+    // P8-F: the last sample of the window is often a drifted one (the vendor
+    // scheduler moves the thread off its mask and back).  Reporting it made a
+    // correctly pinned worker look misplaced ("group pinned physical=7 ...
+    // actual=5") and the pair check then rejected a pair that was fine, so the
+    // landing handed upwards is a CPU that was really observed on the core.
+    result.actual_cpu = stable_cpu >= 0 ? stable_cpu : last_cpu;
+    if (hits >= min_hits) {
+        result.ok = true;
+        return result;
+    }
+    // Second chance: the mask readback proves the thread is confined to this
+    // physical core even though this sampling window drifted (a busy sibling
+    // and the vendor scheduler can starve the sampler without the affinity
+    // being lost).  Per-round placement monitoring still catches real
+    // migration afterwards, so this is a signal, not a blank cheque.
+    //
+    // The readback only proves which CPUs are *allowed*, never where the
+    // thread actually runs, so the landing is checked as well (P0-B).  The
+    // device log shows "WORKER group pin soft-accepted physical=3
+    // mask=-103 actual=6": sched_setaffinity() reported success while the
+    // worker ran on another physical core, so that pair was measured against
+    // the wrong core and retried 86 times without ever keeping a round.  A
+    // landing outside the target core is a failed pin, not a soft accept.
+    // P8-F: the second chance needs real evidence.  A worker that spent 21 of
+    // 24 samples on another core is not "sampled at a bad moment", it is not
+    // pinned; accepting it produced pairs whose workers drifted away and whose
+    // rounds were all discarded.
+    if (result.last_errno == 0 && affinity_readback_covers_core(physical) &&
+        last_cpu >= 0 && read_physical_core_key(last_cpu) == physical &&
+        hits * 4 >= kSamples) {
+        g_pin_soft_accepts.fetch_add(1, std::memory_order_relaxed);
+        OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
+                     "WORKER group pin soft-accepted physical=%{public}d mask=%{public}d actual=%{public}d hits=%{public}d/%{public}d",
+                     physical, mask_cpu, last_cpu, hits, kSamples);
+        result.ok = true;
+        return result;
+    }
     return result;
 }
 
@@ -834,6 +943,92 @@ int read_smt_siblings(int physical, int* out, int capacity) {
         }
     }
     return count;
+}
+
+// P8-C: the other logical CPU that shares this one's physical core, -1 when the
+// core has no SMT sibling or sysfs is unreadable.  The same-core SMT pair needs
+// exactly this number to split its two workers onto two hardware threads.
+int smt_peer_of(int cpu) {
+    if (cpu < 0) {
+        return -1;
+    }
+    int siblings[8] = {};
+    const int count = read_smt_siblings(read_physical_core_key(cpu), siblings, 8);
+    for (int index = 0; index < count; ++index) {
+        if (siblings[index] != cpu) {
+            return siblings[index];
+        }
+    }
+    return -1;
+}
+
+// P8-C: move an already-running benchmark worker (never the caller) onto one
+// logical CPU and read its real placement back from /proc/<tid>/stat, which is
+// the only interface that tells the truth about placement on this kernel.
+// Returns the CPU the thread really ran on (== cpu when the move took effect),
+// or -1 when it could not be sampled at all.
+int rebind_worker_tid(int tid, int cpu) {
+    if (tid <= 0 || cpu < 0 || cpu >= CPU_SETSIZE) {
+        return -1;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    if (sched_setaffinity(tid, sizeof(set), &set) != 0) {
+        return -1;
+    }
+    char path[64] = {};
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    ProcStatReader reader(path);
+    int last = -1;
+    for (int sample = 0; sample < 48; ++sample) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        const int landed = reader.processor();
+        if (landed >= 0) {
+            last = landed;
+            if (landed == cpu) {
+                return cpu;
+            }
+        }
+    }
+    return last;
+}
+
+// P8-D: run_pair() call counter.  A direction records the delta it observed, so
+// the diag report can prove the direction wrapper really invoked run_pair
+// instead of only sleeping (the old pinAttempts=0 next to a 12 s wall).
+std::atomic<int> g_pair_calls{0};
+// P8-C: same-core SMT pairs whose two workers were found on one hardware
+// thread.  Counted per detection so a report can see the fallback fire.
+std::atomic<int> g_smt_collisions{0};
+// P8-E: "still conflicting" bookkeeping.  pin_conflict_cells counted every
+// direction that *ended* a pass on a shared hardware thread, but a later pass
+// or the recovery sweep usually pins the same direction cleanly, so the note
+// claimed N/A cells on runs whose matrix was complete.  The map holds only the
+// directions whose final state is still a landing conflict.
+std::mutex g_conflict_mutex;
+std::map<long long, int> g_conflict_final;  // guarded by g_conflict_mutex
+
+long long conflict_key(int row, int column, bool reverse) {
+    return (static_cast<long long>(row) << 20) |
+           (static_cast<long long>(column) << 8) | (reverse ? 1 : 0);
+}
+void mark_final_conflict(int row, int column, bool reverse, bool conflict) {
+    std::lock_guard<std::mutex> lock(g_conflict_mutex);
+    const long long key = conflict_key(row, column, reverse);
+    if (conflict) {
+        g_conflict_final[key] = 1;
+    } else {
+        g_conflict_final.erase(key);
+    }
+}
+int final_conflict_cells() {
+    std::lock_guard<std::mutex> lock(g_conflict_mutex);
+    return static_cast<int>(g_conflict_final.size());
+}
+void clear_final_conflicts() {
+    std::lock_guard<std::mutex> lock(g_conflict_mutex);
+    g_conflict_final.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,6 +1212,23 @@ const CpuTopology& cpu_topology() {
     return topology;
 }
 
+// Task-128 landing policy (AL00U/AL10U device evidence): the vendor kernel
+// widens a narrow affinity mask to the whole cluster, so a cross-core worker
+// can land on either sibling of either core.  What a cross-core cell must
+// still prove is that the two threads sat on two *different* physical cores
+// belonging to the two labelled clusters; a thread that drifted out of its
+// cluster measured another cluster and is dropped.
+bool landing_in_cluster(int landing, int cpu) {
+    if (landing < 0 || cpu < 0) {
+        return false;
+    }
+    const CpuTopology& topology = cpu_topology();
+    if (landing >= topology.cpu_count || cpu >= topology.cpu_count) {
+        return false;
+    }
+    return topology.cluster_of[landing] == topology.cluster_of[cpu];
+}
+
 // Affinity encoding for a whole SMT group.  A thread-mode cross-core worker
 // only has to land somewhere on its own physical core, so give the scheduler
 // both siblings instead of one logical CPU.  This is what makes a full 9x9
@@ -1072,6 +1284,12 @@ std::vector<int> probe_pinnable_cores() {
     g_core_bindings.clear();
     const long online = sysconf(_SC_NPROCESSORS_ONLN);
     const int count = (online > 0 && online < 256) ? static_cast<int>(online) : 1;
+    // Number of logical CPUs the kernel exposes, online or not.  Enumeration
+    // walks this range and filters by real online state, because after a
+    // hot-plug the online count no longer matches the CPU numbering.
+    const long configured = sysconf(_SC_NPROCESSORS_CONF);
+    const int nr_cpus =
+        (configured > 0 && configured < 256) ? static_cast<int>(configured) : count;
     {
         cpu_set_t allowed;
         CPU_ZERO(&allowed);
@@ -1086,11 +1304,8 @@ std::vector<int> probe_pinnable_cores() {
         }
         OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
                      "AFFINITY current=%{public}s", list);
-        for (int cpu = 0; cpu < count; ++cpu) {
-            char path[160] = {};
-            std::snprintf(path, sizeof(path),
-                          "/sys/devices/system/cpu/cpu%d/online", cpu);
-            const bool is_online = access(path, F_OK) != 0 || access(path, R_OK) == 0;
+        for (int cpu = 0; cpu < nr_cpus; ++cpu) {
+            const bool is_online = cpu_online_state(cpu);
             OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
                          "TOPO cpu=%{public}d sib=0x%{public}llx key=%{public}d onlineFile=%{public}d",
                          cpu, read_thread_siblings_mask(cpu),
@@ -1114,11 +1329,27 @@ std::vector<int> probe_pinnable_cores() {
         }
     }
     std::vector<int> mask_codes;
-    for (int mask = 0; mask < count; ++mask) {
-        mask_codes.push_back(mask);
+    {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        sched_getaffinity(gettid(), sizeof(allowed), &allowed);
+        for (int cpu = 0; cpu < nr_cpus; ++cpu) {
+            // Both conditions matter: an offline core cannot be bound even if
+            // the affinity mask still lists it, and a core outside the mask
+            // cannot be bound even though it is online.
+            if (!cpu_online_state(cpu) || CPU_ISSET(cpu, &allowed) == 0) {
+                continue;
+            }
+            mask_codes.push_back(cpu);
+        }
     }
     // Also try each SMT pair as one affinity set (encoded as -100-first_cpu).
-    for (int cpu = 0; cpu < count; ++cpu) {
+    // Only pairs whose two thread numbers were both enumerated above are
+    // offered: a group mask naming an offline sibling is rejected by the
+    // scheduler and cost a probe attempt on every run.
+    const int enumerated = static_cast<int>(mask_codes.size());
+    for (int index = 0; index < enumerated; ++index) {
+        const int cpu = mask_codes[static_cast<std::size_t>(index)];
         const unsigned long long siblings = read_thread_siblings_mask(cpu);
         int first = -1;
         int bits = 0;
@@ -1130,7 +1361,16 @@ std::vector<int> probe_pinnable_cores() {
                 ++bits;
             }
         }
-        if (bits == 2 && first == cpu && cpu + 1 < count) {
+        if (bits != 2 || first != cpu) {
+            continue;
+        }
+        const int sibling = cpu + 1;
+        const bool sibling_available =
+            sibling < nr_cpus &&
+            std::find(mask_codes.begin(),
+                      mask_codes.begin() + enumerated, sibling) !=
+                mask_codes.begin() + enumerated;
+        if (sibling_available) {
             mask_codes.push_back(-100 - cpu);
         }
     }
@@ -1462,6 +1702,26 @@ private:
                     config->affinity_mask = candidates[index];
                     break;
                 }
+                // Same second chance as the group path: sched_setaffinity()
+                // returned 0 and the kernel readback confines us to this
+                // physical core, so the pin holds even if the sampler drifted.
+                // The landing check is mandatory (P0-B): an accepted pin whose
+                // worker actually runs on another physical core measures the
+                // wrong core and is retried until the budget is gone.
+                if (pin.last_errno == 0 &&
+                    affinity_readback_covers_core(config->physical_core) &&
+                    pin.actual_cpu >= 0 &&
+                    read_physical_core_key(pin.actual_cpu) ==
+                        config->physical_core) {
+                    g_pin_soft_accepts.fetch_add(1, std::memory_order_relaxed);
+                    OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
+                                 "WORKER pin soft-accepted physical=%{public}d mask=%{public}d actual=%{public}d",
+                                 config->physical_core, candidates[index],
+                                 pin.actual_cpu);
+                    config->affinity_mask = candidates[index];
+                    pin.ok = true;
+                    break;
+                }
             }
         }
         config->affinity_ok.store(pin.ok, std::memory_order_release);
@@ -1558,6 +1818,19 @@ enum RunState : int {
     kFailed = 4,
 };
 
+// Why a result may not describe an undisturbed hand-off (P0-4).  A run is
+// flagged as untrusted when any of these fires; the individual bits are kept
+// so the UI can say what happened instead of a bare "untrusted".
+constexpr int kQualityNaRatio = 1 << 0;       // too many N/A cells
+constexpr int kQualitySingleSided = 1 << 1;   // one direction of a cell lost
+constexpr int kQualityClockDip = 1 << 2;      // rounds ran on an unramped clock
+constexpr int kQualitySlowCell = 1 << 3;      // one cell far slower than the rest
+constexpr int kQualityDiscard = 1 << 4;       // too many rounds rejected
+constexpr int kQualityViolation = 1 << 5;     // placement monitor fired
+constexpr int kQualityBudget = 1 << 6;        // wall-clock budget truncated the run
+constexpr int kQualityThin = 1 << 7;          // pinned but too few usable rounds
+constexpr int kQualityRecovery = 1 << 8;      // recovery sweep threw, cell skipped
+
 struct SharedState {
     std::mutex mutex;
     std::vector<float> matrix;
@@ -1577,10 +1850,544 @@ struct SharedState {
     std::atomic<float> latency{0.0f};
     std::atomic<int> thread_done{0};
     std::atomic<int> thread_total{0};
+
+    // Result-quality telemetry (P0-1/P0-4/P0-5).  These counters are the only
+    // record of why a cell is missing or suspicious, so they are exposed to the
+    // UI (benchQuality) and quoted in the CSV comment block instead of living
+    // only in the device log.
+    std::atomic<int> na_cells{0};          // off-diagonal N/A after recovery
+    std::atomic<int> single_side_na{0};    // cell with exactly one direction pinned
+    std::atomic<int> both_side_na{0};      // cell with neither direction pinned
+    std::atomic<int> budget_skips{0};      // cells forfeited to the wall-clock budget
+    std::atomic<int> clock_dips{0};        // rounds dropped for an unramped clock
+    std::atomic<int> clock_soft_accepts{0};  // rounds admitted by the clock starvation fallback
+    std::atomic<int> thin_cells{0};        // pinned but kept < kMinKeptRounds
+    // Task-128 tier 2: cells whose value came from the relaxed (degraded)
+    // sampling pass because the strict pass kept too few rounds.
+    std::atomic<int> relaxed_cells{0};
+    // P7-E8: directions that only produced a value through the tier-3
+    // very-low fallback (cluster-internal pinning).
+    std::atomic<int> very_low_cells{0};
+    std::atomic<int> pin_failed_cells{0};  // affinity lost on one/both directions
+    std::atomic<int> recovery_failed_cells{0};  // cells the recovery sweep threw on
+    // Pin failures split by cause (P0-B2): the mask readback was rejected or
+    // rewritten, versus the readback was fine while the real landing sat on
+    // another physical core.
+    std::atomic<int> pin_landing_mismatch_cells{0};
+    std::atomic<int> pin_mask_rejected_cells{0};
+    // P8-C: directions whose two workers both pinned but shared one hardware
+    // thread of the requested core (reason code pin-landing-conflict).
+    std::atomic<int> pin_conflict_cells{0};
+    std::atomic<int> discarded_rounds{0};  // rounds rejected by placement/monitor
+    std::atomic<int> kept_rounds{0};       // rounds that survived into a minimum
+    std::atomic<int> violations{0};        // placement-monitor violations, run total
+    std::atomic<int> quality_flags{0};     // bitmask, kQuality* bits
+    // Per-CPU clock baseline (P1-9 rework).  One run-wide peak is wrong on a
+    // heterogeneous SoC: this device runs 1966 MHz on the prime core, 1572 MHz
+    // on the mid cluster and 873 MHz on the little cluster, so a gate at
+    // 0.8 * 1966 = 1572.8 puts the whole mid cluster below the threshold
+    // (1572 < 1572.8) and the little cluster at 0.44 of it.  That single
+    // comparison discarded 121381 of 121395 rounds on the device.
+    static constexpr int kClockMaxCpu = 64;
+    std::atomic<int> clock_core_peak_mhz[kClockMaxCpu];
+    std::atomic<float> clock_peak_mhz{0.0f};
+    std::atomic<long long> clock_mhz_sum{0};
+    std::atomic<int> clock_mhz_count{0};
+    std::atomic<float> clock_kept_mean_mhz{0.0f};
+    std::string quality_note;
 };
 
 SharedState g_shared;
 std::thread g_runner;
+
+// Retry-waste budget (P0-3 rework).  The previous design put a 300 s
+// wall-clock deadline over the whole run and forfeited every remaining cell
+// when it expired.  That is wrong for a slow but healthy device: a 9-core cold
+// start legitimately needs 148-276 s, so a correct measurement was being cut in
+// half and the half matrix was still reported as "done".  What needs a bound is
+// the *waste*: retry ladders, window waits, recovery sweeps and patient pin
+// waits chained into 1549 s on a pathological device.  Only that waste is
+// charged here; the worker loops that do the actual measuring never charge it,
+// so a clean device may take as long as it needs and never sees a budget N/A.
+std::atomic<long long> g_retry_waste_ns{0};
+std::atomic<int> g_retry_waste_limit_ms{90000};
+
+// Whole-run wall-clock backstop (P1-5).  The retry-waste budget bounds waste,
+// not duration: on a pathological device chained retry ladders, window waits
+// and recovery sweeps still have no upper bound.  The old fixed 300 s deadline
+// was removed because a healthy 9-core cold start legitimately needs 148-276 s,
+// so this backstop sits far above a healthy run and exists only to end a run
+// that would otherwise never finish.
+constexpr long long kWallClockBackstopMs = 600000;
+
+long long steady_now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+long long retry_waste_ms() {
+    return g_retry_waste_ns.load(std::memory_order_relaxed) / 1000000;
+}
+
+bool retry_waste_exceeded() {
+    const int limit = g_retry_waste_limit_ms.load(std::memory_order_relaxed);
+    return limit > 0 && retry_waste_ms() >= limit;
+}
+
+// True once this run has been going for kWallClockBackstopMs.  Reported as a
+// graceful end of the current pass (unmeasured cells stay N/A), never as a
+// failure or a forfeit.
+bool wall_clock_backstop_hit(long long run_started_ns) {
+    return steady_now_ns() - run_started_ns >= kWallClockBackstopMs * 1000000LL;
+}
+
+// Historical name kept: a call site that used to ask "is the whole run out of
+// time?" now asks "has the run entered its cheap retry phase?".  Crossing the
+// waste threshold no longer forfeits a cell - it only shortens the retry and
+// window allowances of the directions that are still ahead (see
+// DirectionAllowance below).  The previous build turned the crossing itself
+// into "every remaining cell fails immediately", which is where
+// "预算跳过 72 格" came from.
+std::atomic<bool> g_frugal_mode{false};
+
+bool budget_exhausted() {
+    if (g_frugal_mode.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    if (!retry_waste_exceeded()) {
+        return false;
+    }
+    g_frugal_mode.store(true, std::memory_order_relaxed);
+    return true;
+}
+
+// Per-direction retry allowance.  A direction is bounded on its own numbers and
+// never by the state of another pair: 24 ladder attempts and 2.5 s of retry
+// waste normally, 8 attempts and 700 ms once the run is frugal.  The window
+// wait has a larger cap (12 s / 900 ms) because waiting for a scheduler window
+// is legitimate work rather than a ladder spin, and it is capped per direction
+// too, so one closed window cannot cost the next cell its turn.
+constexpr int kDirectionRetryAttempts = 24;
+constexpr long long kDirectionWasteCapMs = 2500;
+constexpr int kDirectionRetryAttemptsFrugal = 8;
+constexpr long long kDirectionWasteCapMsFrugal = 700;
+constexpr long long kDirectionWindowCapMs = 12000;
+constexpr long long kDirectionWindowCapMsFrugal = 900;
+
+struct DirectionAllowance {
+    int attempts = kDirectionRetryAttempts;
+    long long waste_cap_ms = kDirectionWasteCapMs;
+    long long window_cap_ms = kDirectionWindowCapMs;
+    long long started_ms = 0;
+    bool frugal = false;
+    int attempts_used = 0;
+
+    DirectionAllowance()
+        : started_ms(retry_waste_ms()), frugal(budget_exhausted()) {
+        if (frugal) {
+            attempts = kDirectionRetryAttemptsFrugal;
+            waste_cap_ms = kDirectionWasteCapMsFrugal;
+            window_cap_ms = kDirectionWindowCapMsFrugal;
+        }
+    }
+    long long spent_ms() const { return retry_waste_ms() - started_ms; }
+    bool allows_retry() const {
+        return attempts_used < attempts && spent_ms() < waste_cap_ms;
+    }
+    long long wait_left_ms() const {
+        const long long left = window_cap_ms - spent_ms();
+        return left > 0 ? left : 0;
+    }
+};
+
+// Charges the wall time of one retry/wait/sweep scope to the retry-waste
+// budget.  The measured worker loops are never inside one of these: a ladder
+// iteration (sleep + failed attempt) is waste, a measurement is not.
+struct RetryWasteTimer {
+    long long started_ns = 0;
+    RetryWasteTimer() : started_ns(steady_now_ns()) {}
+    ~RetryWasteTimer() {
+        g_retry_waste_ns.fetch_add(steady_now_ns() - started_ns,
+                                   std::memory_order_relaxed);
+    }
+    RetryWasteTimer(const RetryWasteTimer&) = delete;
+    RetryWasteTimer& operator=(const RetryWasteTimer&) = delete;
+};
+
+// ---------------------------------------------------------------------------
+// Diagnostics snapshot (schema cl-diag-3)
+// ---------------------------------------------------------------------------
+// diagEnable(true) turns the per-cell collection on; the device / CPU /
+// thermal snapshot and the run summary are produced either way, so a report is
+// meaningful even when no test has ever been run in this process.
+// Task-128 (clock observability): per-direction clock statistics the diag
+// report exposes.  slot_* MHz is the distribution of the rounds this call
+// kept, ref_peak_mhz is the reference the ramp gate compared against (the
+// pre-round single-thread baseline, or the per-CPU peak when the gate is off),
+// drops_strict counts rounds the gate refused, drops_relaxed counts rounds
+// that fell below the band but were admitted (record-only mode), and
+// soft_accepts counts starving rounds admitted on purpose.
+struct ClockStats {
+    float slot_min_mhz = 0.0f;
+    float slot_med_mhz = 0.0f;
+    float slot_max_mhz = 0.0f;
+    float ref_peak_mhz = 0.0f;
+    int drops_strict = 0;
+    int drops_relaxed = 0;
+    int soft_accepts = 0;
+};
+
+// kClockGateMode = 0 records clock only; 1 enables the early ramp gate that
+// judged the first kClockRampRounds rounds of a pair against
+// kClockRampBand * the pre-round single-thread baseline.
+constexpr int kClockGateMode = 0;
+constexpr int kClockRampRounds = 3;
+constexpr float kClockRampBand = 0.85f;
+constexpr float kClockBandRecord = 0.90f;
+
+struct DiagDir {
+    bool valid = false;
+    bool reverse = false;
+    float ns = std::numeric_limits<float>::quiet_NaN();
+    std::string na_reason;
+    long long wall_ms = 0;
+    int kept_rounds = 0;
+    int discarded_rounds = 0;
+    long long iterations_used = 0;
+    float quantum_ns = 0.0f;
+    int levels = 0;
+    int pin_attempts = 0;
+    int pin_failures = 0;
+    // P10-B: errno of the direction's pin attempts; valid=false means the
+    // direction never reached sched_setaffinity (exported as JSON null).
+    int pin_errno = -1;
+    bool pin_errno_valid = false;
+    int landed_a = -1;
+    int landed_b = -1;
+    unsigned mhz_before = 0;
+    unsigned mhz_during = 0;
+    unsigned mhz_after = 0;
+    long long retry_waste_ms = 0;
+    int coarse_steps = 0;
+    // P7-E8: "high" | "low" | "very-low"; empty = unknown.
+    std::string confidence;
+    // P8-D: requested mask / kernel readback / expected physical core, plus
+    // how the direction spent its wall clock (window wait and run_pair calls).
+    int req_mask_a = -1;
+    int req_mask_b = -1;
+    std::string allowed_a;
+    std::string allowed_b;
+    int target_core_a = -1;
+    int target_core_b = -1;
+    long long window_wait_ms = 0;
+    int pair_calls = 0;
+    int landings_collided = 0;
+    ClockStats clock;
+};
+
+struct DiagCell {
+    int row = 0;
+    int column = 0;
+    int cpu_a = -1;
+    int cpu_b = -1;
+    bool same_physical = false;
+    bool prime_pair = false;
+    bool cross_cluster = false;
+    float final_ns = std::numeric_limits<float>::quiet_NaN();
+    std::string na_reason;
+    DiagDir dirs[2];
+    // P8-A: per-pass bookkeeping.  The direction records above keep the best
+    // accepted pass; counters of every pass (accepted or not) are summed here so
+    // nothing measured during a retry is lost from the evidence.
+    int accepted_passes = 0;
+    int failed_passes = 0;
+    int pin_attempts_total = 0;
+    int pin_failures_total = 0;
+    int landings_collided = 0;
+};
+
+struct DiagTimelineEntry {
+    long long t_ms = 0;
+    std::string event;
+    std::string detail;
+};
+
+std::atomic<bool> g_diag_enabled{false};
+std::mutex g_diag_mutex;
+std::vector<DiagCell> g_diag_cells;                 // guarded by g_diag_mutex
+std::vector<DiagTimelineEntry> g_diag_timeline;     // guarded by g_diag_mutex
+std::string g_diag_mode;                            // guarded by g_diag_mutex
+int g_diag_n = 0;
+long long g_diag_iterations = 0;
+long long g_diag_runs = 0;
+long long g_diag_started_ms = 0;
+long long g_diag_ended_ms = 0;
+bool g_diag_aborted = false;
+bool g_diag_ran = false;
+
+// P9-A: build identity reported by ArkTS before it exports a report.  Until
+// benchDiagSetAppInfo() is called, app.version and app.versionCode are null
+// instead of the old hard-coded "1.0".  Guarded by g_diag_mutex.
+bool g_diag_app_version_set = false;
+std::string g_diag_app_version;
+bool g_diag_app_version_code_set = false;
+long long g_diag_app_version_code = 0;
+
+// P9-B: per-stage wall clock of the last run, in ms.  Written by the runner
+// and read by diagReport(); setup/pinWait/measure/recovery/slowPlateau/
+// cooldown are disjoint slices of the run window, and otherMs is the remainder
+// (elapsedMs - the six named stages, clamped at 0).
+std::atomic<long long> g_diag_stage_setup_ms{0};
+std::atomic<long long> g_diag_stage_pin_wait_ms{0};
+std::atomic<long long> g_diag_stage_measure_ms{0};
+std::atomic<long long> g_diag_stage_recovery_ms{0};
+std::atomic<long long> g_diag_stage_slow_plateau_ms{0};
+std::atomic<long long> g_diag_stage_cooldown_ms{0};
+std::atomic<long long> g_diag_stage_other_ms{0};
+
+// P9-D: real process-level clock peak of the last run.  The per-core monitors
+// are cleared at run entry and only their max is meaningful after run end, so
+// it is snapshotted there instead of being recomputed (and lost) later.
+std::atomic<long long> g_diag_clock_peak_mhz{0};
+
+// P9-C: which source the quality counters came from (1 = diag cells,
+// 2 = matrix triangles); guarded by g_diag_mutex.
+int g_diag_na_source = 0;
+
+void diag_timeline(const char* event, const std::string& detail) {
+    if (!g_diag_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_diag_mutex);
+    DiagTimelineEntry entry;
+    entry.t_ms = steady_now_ns() / 1000000;
+    entry.event = event;
+    entry.detail = detail;
+    g_diag_timeline.push_back(entry);
+    if (g_diag_timeline.size() > 500) {
+        g_diag_timeline.erase(g_diag_timeline.begin());
+    }
+}
+
+// P8-B: the cell-level value of a pair is null only when BOTH direction
+// records are null.  When exactly one direction was accepted its own number is
+// reported (it is never invented); when both exist the old mean is kept.
+float diag_pair_value(float first, float second) {
+    const bool first_ok = !std::isnan(first);
+    const bool second_ok = !std::isnan(second);
+    if (first_ok && second_ok) {
+        return (first + second) / 2.0f;
+    }
+    if (first_ok) {
+        return first;
+    }
+    if (second_ok) {
+        return second;
+    }
+    return std::numeric_limits<float>::quiet_NaN();
+}
+
+// P9-C: quality counters derived from the same diag cells the report exports,
+// so naCells/singleSideNa/bothSideNa cannot disagree with cells[].dirs[].
+// naCells counts cells whose final value is null; single/both count cells by
+// how many of their two directions are N/A; na_dirs is the direction total
+// behind the note wording "N/A 格 N 个（方向 M 个：单边 X、双边 Y）".
+// Returns false when no diag cells exist (diagnostics off), so the caller can
+// fall back to the old matrix-triangle count.
+bool diag_quality_counts(int expected_cells, int* na_cells,
+                         int* single_side_na, int* both_side_na,
+                         int* na_dirs) {
+    if (!g_diag_enabled.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    std::vector<DiagCell> cells;
+    {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        cells = g_diag_cells;
+    }
+    if (cells.empty()) {
+        return false;
+    }
+    // A backstop-truncated run has fewer cell records than pairs; the matrix
+    // still knows every unmeasured cell, so fall back to it rather than
+    // undercounting N/A.
+    if (expected_cells > 0 &&
+        cells.size() != static_cast<std::size_t>(expected_cells)) {
+        return false;
+    }
+    *na_cells = 0;
+    *single_side_na = 0;
+    *both_side_na = 0;
+    *na_dirs = 0;
+    for (const DiagCell& cell : cells) {
+        const bool first_na = !cell.dirs[0].na_reason.empty() ||
+                              std::isnan(cell.dirs[0].ns);
+        const bool second_na = !cell.dirs[1].na_reason.empty() ||
+                               std::isnan(cell.dirs[1].ns);
+        if (std::isnan(cell.final_ns)) {
+            ++*na_cells;
+        }
+        if (first_na && second_na) {
+            ++*both_side_na;
+            *na_dirs += 2;
+        } else if (first_na || second_na) {
+            ++*single_side_na;
+            ++*na_dirs;
+        }
+    }
+    return true;
+}
+
+// Upsert one cell; called once per completed pair from the matrix thread, so
+// the vector stays in row/column order and the report needs no sort.
+//
+// P8-A: a later pass that FAILED may not erase the record of a pass that was
+// accepted.  Each direction keeps the full field set of its best accepted pass
+// (the faster of two), and a failed pass only adds counters.  This is what used
+// to turn a cell with a measured value into "matrix has a value, both directions
+// null": the retry pass replaced the whole cell.
+void diag_store_cell(const DiagCell& cell) {
+    if (!g_diag_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_diag_mutex);
+    for (DiagCell& existing : g_diag_cells) {
+        if (existing.row != cell.row || existing.column != cell.column) {
+            continue;
+        }
+        for (int index = 0; index < 2; ++index) {
+            const DiagDir& fresh = cell.dirs[index];
+            DiagDir& keep = existing.dirs[index];
+            const bool fresh_ok = !std::isnan(fresh.ns);
+            const bool keep_ok = !std::isnan(keep.ns);
+            // P10-C: counters have exactly one owner - the direction record.
+            // Every pass (accepted or not) adds its pin attempts / failures /
+            // collisions to the direction it belongs to; the cell-level
+            // pinAttemptsTotal is then just dirs[0]+dirs[1] at export.
+            const int attempts = keep.pin_attempts + fresh.pin_attempts;
+            const int failures = keep.pin_failures + fresh.pin_failures;
+            const int collided =
+                keep.landings_collided + fresh.landings_collided;
+            if (fresh_ok && (!keep_ok || fresh.ns <= keep.ns)) {
+                keep = fresh;
+            } else if (!fresh_ok && std::isnan(keep.ns) && keep.na_reason.empty()) {
+                // Still open: keep the newest reason for the honest N/A below.
+                keep.na_reason = fresh.na_reason;
+            }
+            keep.pin_attempts = attempts;
+            keep.pin_failures = failures;
+            keep.landings_collided = collided;
+        }
+        existing.accepted_passes += cell.accepted_passes;
+        existing.failed_passes += cell.failed_passes;
+        existing.pin_attempts_total += cell.pin_attempts_total;
+        existing.pin_failures_total += cell.pin_failures_total;
+        existing.landings_collided += cell.landings_collided;
+        existing.final_ns =
+            diag_pair_value(existing.dirs[0].ns, existing.dirs[1].ns);
+        if (!std::isnan(existing.final_ns)) {
+            existing.na_reason.clear();
+        } else if (existing.na_reason.empty()) {
+            for (const DiagDir& dir : existing.dirs) {
+                if (!dir.na_reason.empty()) {
+                    existing.na_reason = dir.na_reason;
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    g_diag_cells.push_back(cell);
+}
+
+// The recovery sweep fills a cell after the main pass, so it updates the
+// recorded final value / reason instead of storing a second entry.
+void diag_update_final(int row, int column, bool reverse, float ns,
+                       const char* na_reason) {
+    if (!g_diag_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_diag_mutex);
+    for (DiagCell& cell : g_diag_cells) {
+        if (cell.row != row || cell.column != column) {
+            continue;
+        }
+        DiagDir& dir = cell.dirs[reverse ? 1 : 0];
+        dir.valid = true;
+        dir.reverse = reverse;
+        // P8-A: never overwrite an already-good direction number with NaN, and
+        // never overwrite a faster accepted value with a slower one.
+        if (!std::isnan(ns)) {
+            if (std::isnan(dir.ns) || ns < dir.ns) {
+                dir.ns = ns;
+                dir.na_reason.clear();
+            }
+        } else if (std::isnan(dir.ns)) {
+            dir.na_reason = na_reason != nullptr ? na_reason : "pin-failed";
+        }
+        // Cell-level value: null only when both directions are null (P8-B).
+        cell.final_ns = diag_pair_value(cell.dirs[0].ns, cell.dirs[1].ns);
+        if (!std::isnan(cell.final_ns)) {
+            cell.na_reason.clear();
+        } else if (cell.na_reason.empty() && na_reason != nullptr) {
+            cell.na_reason = na_reason;
+        }
+        return;
+    }
+}
+
+// The finished matrix and the diag cells are two views of one run.  After the
+// recovery sweep the matrix is the only authoritative record, so every diag
+// cell is re-read from it: a cell that was filled late kept finalNs=null in
+// the report while the CSV/matrix reported a number (P1-C: 2 cells differed,
+// e.g. matrix[1][6]=114.584 ns with cells.finalNs=null).
+void diag_sync_from_matrix(const std::vector<float>& matrix, int n) {
+    if (!g_diag_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_diag_mutex);
+    for (DiagCell& cell : g_diag_cells) {
+        if (cell.row < 0 || cell.column < 0 || cell.row >= n ||
+            cell.column >= n) {
+            continue;
+        }
+        // P8-B: the matrix carries one value per direction, so it can only
+        // complete a direction that has no record yet (a recovery pass).  It is
+        // never used to invent the other direction or to overwrite the accepted
+        // value of an earlier pass.
+        const float upper =
+            matrix[static_cast<std::size_t>(cell.row) * n + cell.column];
+        const float lower =
+            matrix[static_cast<std::size_t>(cell.column) * n + cell.row];
+        if (upper >= 0.0f && std::isnan(cell.dirs[0].ns)) {
+            cell.dirs[0].valid = true;
+            cell.dirs[0].ns = upper;
+            cell.dirs[0].na_reason.clear();
+        }
+        if (lower >= 0.0f && std::isnan(cell.dirs[1].ns)) {
+            cell.dirs[1].valid = true;
+            cell.dirs[1].ns = lower;
+            cell.dirs[1].na_reason.clear();
+        }
+        cell.final_ns = diag_pair_value(cell.dirs[0].ns, cell.dirs[1].ns);
+        if (!std::isnan(cell.final_ns)) {
+            cell.na_reason.clear();
+            continue;
+        }
+        // No value: report null, and keep the real per-direction reason instead
+        // of the old hard-coded "pin-failed".
+        if (!cell.na_reason.empty()) {
+            continue;
+        }
+        for (const DiagDir& dir : cell.dirs) {
+            if (!dir.na_reason.empty()) {
+                cell.na_reason = dir.na_reason;
+                break;
+            }
+        }
+    }
+}
 
 bool abort_requested() {
     return g_shared.abort.load(std::memory_order_acquire);
@@ -1619,9 +2426,96 @@ struct PairOutcome {
     // scheduler state for its whole window has median == minimum; one that
     // saw both states has a median well above the minimum.
     float median_ns = std::numeric_limits<float>::quiet_NaN();
+    // Plain minimum of the same samples: the value the estimator above rejected
+    // when the round fell below the floor, kept so a log shows both.
+    float sample_min_ns = std::numeric_limits<float>::quiet_NaN();
     bool affinity_ok = false;
+    // Pin-failure classification (P0-B2).  The mask readback only proves which
+    // CPUs are *allowed*; a run whose real landing is outside the target
+    // physical core is not retryable (the same mask cannot change where the
+    // kernel puts the thread), so it is reported with its own reason code
+    // instead of being hammered by the retry ladder.
+    bool pin_landing_mismatch = false;
+    bool pin_mask_rejected = false;
+    // P8-C: both workers pinned, yet the two threads did not end up on two
+    // different hardware threads of the requested physical core.  Reported with
+    // its own code so it is never confused with a refused mask.
+    bool landing_conflict = false;
     bool aborted = true;
+    // Task-128 clock telemetry for this call (min/median/max MHz, the ramp
+    // gate's drops and the starvation soft accepts); copied into diag JSON.
+    ClockStats clock;
+
+    // Result telemetry (P1-10 / quality).  kept is how many rounds survived
+    // into the minimum, levels is how many distinct values they produced and
+    // quantum_ns is the smallest gap between those values - i.e. the
+    // resolution the timer actually gave this call.  A fine clock spreads the
+    // rounds over many levels; a coarse one collapses them onto a lattice,
+    // which is what the adaptive doubling below reacts to.
+    std::size_t kept = 0;
+    int levels = 0;
+    float quantum_ns = 0.0f;
+    // Both pins landed, regardless of how many rounds survived.  Kept apart
+    // from affinity_ok (which also needs kMinKeptRounds usable rounds) so the
+    // two failure modes can be counted separately.
+    bool pin_ok = false;
+    // Pinned but fewer than kMinKeptRounds usable rounds: the call reports a
+    // number, but not one a minimum can stand on.
+    bool thin = false;
+
+    // Diagnostics (cl-diag-3): the per-direction numbers the quality string
+    // never exposed.  Collected unconditionally (they are a handful of ints on
+    // an object that already exists) and copied into the diag report only when
+    // diagEnable(true) is active.
+    long long wall_ms = 0;
+    long long iterations_used = 0;
+    int pin_attempts = 0;
+    int pin_failures = 0;
+    // P10-B: last pin errno; valid=false -> null in the report.
+    int pin_errno = -1;
+    bool pin_errno_valid = false;
+    int landed_a = -1;
+    int landed_b = -1;
+    unsigned mhz_before = 0;
+    unsigned mhz_during = 0;
+    unsigned mhz_after = 0;
+    long long retry_waste_ms = 0;
+    int coarse_steps = 0;
+    int discarded_rounds = 0;
+    std::string na_reason;
+    // P7-E8: sampling confidence of the accepted window
+    // (0=none/high, 1=low/tier2-relaxed, 2=very-low/tier3).
+    int confidence = 0;
+    // P8-D: self-evident pin evidence for the diag report - the affinity code
+    // that was requested, the mask the kernel read back, the physical core the
+    // worker was expected on, how long the window wait took and how many
+    // run_pair() calls the direction really made.
+    int req_mask_a = -1;
+    int req_mask_b = -1;
+    std::string allowed_a;
+    std::string allowed_b;
+    int target_core_a = -1;
+    int target_core_b = -1;
+    long long window_wait_ms = 0;
+    int pair_calls = 0;
+    int landings_collided = 0;
 };
+
+// P7-E8: name the sampling confidence for the diag JSON.  0 means the window
+// was accepted at the default strictness and is reported as "high"; 1 is the
+// tier-2 relaxed window ("low"); 2 is the P7 tier-3 window ("very-low").
+inline const char* diag_confidence_name(int confidence) {
+    switch (confidence) {
+    case 1:
+        return "low";
+    case 2:
+        return "very-low";
+    case 0:
+        return "high";
+    default:
+        return nullptr;
+    }
+}
 
 // A same-core SMT sibling pair.  It is not part of the physical-core matrix;
 // it is the "thread-to-thread" part of the Windows matrix that can still be
@@ -1632,6 +2526,52 @@ struct ThreadPairResult {
     int second = 0;
     float latency_ns = std::numeric_limits<float>::quiet_NaN();
 };
+
+// SMT pairs of the last run (guarded by g_diag_mutex).
+std::vector<ThreadPairResult> g_diag_thread_pairs;
+
+// Diagnostics: copy one direction's evidence into the report shape.  NaN is
+// kept as NaN here and turned into JSON null by the report writer.
+DiagDir diag_dir_from(const PairOutcome& outcome, bool reverse) {
+    DiagDir dir;
+    dir.valid = true;
+    dir.reverse = reverse;
+    dir.ns = outcome.affinity_ok ? outcome.latency_ns
+                                 : std::numeric_limits<float>::quiet_NaN();
+    if (std::isnan(dir.ns)) {
+        dir.na_reason =
+            outcome.na_reason.empty() ? "pin-failed" : outcome.na_reason;
+    }
+    dir.wall_ms = outcome.wall_ms;
+    dir.kept_rounds = static_cast<int>(outcome.kept);
+    dir.discarded_rounds = outcome.discarded_rounds;
+    dir.iterations_used = outcome.iterations_used;
+    dir.quantum_ns = outcome.quantum_ns;
+    dir.levels = outcome.levels;
+    dir.pin_attempts = outcome.pin_attempts;
+    dir.pin_failures = outcome.pin_failures;
+    dir.pin_errno = outcome.pin_errno;
+    dir.pin_errno_valid = outcome.pin_errno_valid;
+    dir.landed_a = outcome.landed_a;
+    dir.landed_b = outcome.landed_b;
+    dir.mhz_before = outcome.mhz_before;
+    dir.mhz_during = outcome.mhz_during;
+    dir.mhz_after = outcome.mhz_after;
+    dir.confidence = diag_confidence_name(outcome.confidence);
+    dir.retry_waste_ms = outcome.retry_waste_ms;
+    dir.coarse_steps = outcome.coarse_steps;
+    // P8-D: pin evidence the old report never carried.
+    dir.req_mask_a = outcome.req_mask_a;
+    dir.req_mask_b = outcome.req_mask_b;
+    dir.allowed_a = outcome.allowed_a;
+    dir.allowed_b = outcome.allowed_b;
+    dir.target_core_a = outcome.target_core_a;
+    dir.target_core_b = outcome.target_core_b;
+    dir.window_wait_ms = outcome.window_wait_ms;
+    dir.pair_calls = outcome.pair_calls;
+    dir.landings_collided = outcome.landings_collided;
+    return dir;
+}
 
 // Sampling budget.  The window is stamped by the workers at both edges, so its
 // only error term is the loop entry/exit code, but the *clock* of both cores is
@@ -1648,6 +2588,12 @@ struct ThreadPairResult {
 // minimum is taken over many more independent windows, so one window that
 // happened to straddle a clock or scheduler state costs a smaller fraction of
 // the samples instead of setting the whole cell.
+// Task-128 tier 2 (degrade estimate): rounds of the relaxed sampling pass.
+// 200 windows keep the same minimum-of-windows estimator as the strict pass,
+// so a degraded cell still reports an undisturbed hand-off instead of a mean.
+constexpr int kRelaxedRounds = 200;
+// P7 tier 3: window budget for the very-low-confidence fallback.
+constexpr int kVeryLowRounds = 120;
 constexpr std::uint64_t kCrossIterations = 500;
 constexpr std::uint64_t kSiblingIterations = 500;
 constexpr std::uint64_t kPrimeIterations = 500;
@@ -1676,10 +2622,81 @@ constexpr float kSlowPlateauNs = 135.0f;
 // from the measured same-core SMT latency instead: the slow prime state is
 // roughly five times a sibling hand-off on every SoC seen so far.  The fixed
 // value remains the fallback until the first sibling pair has been measured.
+// Completed cross-cluster cells, used as the machine's own reference for the
+// slow-prime threshold (P1-6).  The 135 ns constant was calibrated on Kirin
+// 9000S; on a slower or differently clocked SoC (9030 Pro sat above it for the
+// whole run) every prime pair then paid up to 16 extra windows for a plateau it
+// never left.  Three times the median of the cells this run already completed
+// is the device-relative equivalent; the old constants remain the fallback
+// until at least three cross-cluster cells exist.
+// Forward declaration: the estimator is defined with the other order
+// statistics far below, but the slow-prime threshold needs it here.
+float median_of(const std::vector<float>& values);
+
+std::mutex g_cross_cells_mutex;
+std::vector<float> g_cross_cells_ns;
+
+void record_cross_cell(float ns) {
+    if (std::isnan(ns) || ns <= 0.0f) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_cross_cells_mutex);
+    if (g_cross_cells_ns.size() < 4096) {
+        g_cross_cells_ns.push_back(ns);
+    }
+}
+
+float cross_cells_median() {
+    std::lock_guard<std::mutex> lock(g_cross_cells_mutex);
+    if (g_cross_cells_ns.size() < 3) {
+        return 0.0f;
+    }
+    return median_of(g_cross_cells_ns);
+}
+
 std::atomic<float> g_sibling_latency_ns{0.0f};
+// A cross-cluster hand-off is the natural reference: the slow prime plateau is
+// a fraction of the device's own cross-cluster latency, not a fixed number of
+// nanoseconds.  The old fallback (max(80 ns, 5x sibling)) sat far above the
+// plateau on a 9030 Pro, so every prime window looked "slow", the plateau loop
+// kept paying for fresh windows and one run took 276 s.  3x the completed
+// cross-cluster median, floored at 30 ns, is the same rule at both ends: a
+// device whose hand-offs are genuinely slow still gets a usable threshold, and
+// no device gets a threshold so high that the loop fires on every window.
 float slow_plateau_threshold() {
+    const float cross_median = cross_cells_median();
+    if (cross_median > 0.0f) {
+        return std::max(30.0f, cross_median * 3.0f);
+    }
     const float sibling = g_sibling_latency_ns.load(std::memory_order_relaxed);
-    return sibling > 0.0f ? std::max(80.0f, sibling * 5.0f) : kSlowPlateauNs;
+    return sibling > 0.0f ? std::max(30.0f, sibling * 3.0f) : kSlowPlateauNs;
+}
+
+// A completed cross-cluster cell is the device-relative reference the slow
+// prime plateau is judged against, so "cross cluster" has to be read from the
+// same topology table the rest of the runner uses rather than from a CPU
+// number.  A device that exposes no cluster id (every cluster_of is negative,
+// or every CPU shares one) still has a prime tier, and a pair that touches the
+// prime tier while the other side does not is the next best reference.
+bool cross_cluster_pair(int cpu_a, int cpu_b) {
+    const CpuTopology& topo = cpu_topology();
+    if (cpu_a < 0 || cpu_b < 0 || cpu_a >= topo.cpu_count ||
+        cpu_b >= topo.cpu_count) {
+        return false;
+    }
+    // Two SMT threads of one physical core are a same-core hand-off, never a
+    // cross-cluster reference.
+    if (topo.physical[cpu_a] == topo.physical[cpu_b]) {
+        return false;
+    }
+    const int cluster_a = topo.cluster_of[cpu_a];
+    const int cluster_b = topo.cluster_of[cpu_b];
+    if (cluster_a >= 0 && cluster_b >= 0) {
+        return cluster_a != cluster_b;
+    }
+    const bool prime_a = topo.is_prime_physical(topo.physical[cpu_a]);
+    const bool prime_b = topo.is_prime_physical(topo.physical[cpu_b]);
+    return prime_a != prime_b;
 }
 // Fresh windows allowed for a prime pair before its value is accepted as is.
 // Each one costs a pin plus ~80 ms of measurement, and only pairs that are
@@ -1688,6 +2705,31 @@ constexpr int kPrimeExtraWindows = 16;
 // Pause between those windows.  Re-measuring immediately only re-enters the
 // same state, so the wait has to be long enough for the core to ramp.
 constexpr int kSlowPlateauWaitMs = 0;
+
+// P1-10: a clock too coarse for the round puts every sample on a lattice, and
+// the minimum then reports a lattice point instead of the hand-off.  The
+// window value is (ticks) / (2 * iterations), so doubling the exchange count
+// halves that step and costs exchange time only - no extra pin and no extra
+// window.  kCoarseQuantumOfLatency is the step, relative to the cell's own
+// latency, above which the result counts as quantised; on a fine clock the
+// adaptive loop below therefore never starts.
+constexpr std::uint64_t kAdaptiveMaxIterations = 4000;
+constexpr int kAdaptiveMaxSteps = 3;
+constexpr float kCoarseQuantumOfLatency = 0.01f;
+
+// A quantised result repeats a handful of values hundreds of times, while a
+// cell that is genuinely bimodal (fast and slow clock plateau) still spreads
+// over many levels.  The level count keeps the adaptive path off for those.
+bool coarse_clock_result(const PairOutcome& result) {
+    if (result.kept < kMinKeptRounds || result.levels <= 0 ||
+        !(result.quantum_ns > 0.0f)) {
+        return false;
+    }
+    if (result.levels > static_cast<int>(result.kept / 4)) {
+        return false;
+    }
+    return result.quantum_ns > kCoarseQuantumOfLatency * result.latency_ns;
+}
 // Per-round logging floods the device log buffer and evicts the per-pair
 // summary lines, so it stays off unless a specific run is being investigated.
 constexpr bool kLogRounds = false;
@@ -1705,11 +2747,78 @@ constexpr bool kLogRounds = false;
 // happens to be clean is clean for the whole window, so the number does not
 // drift with the noise level.  The original Windows tool used the same rule
 // (minimum over ten rounds).
+float median_of(const std::vector<float>& values);
+float low_quantile_of(const std::vector<float>& values, double quantile);
+
 float minimum_of(std::vector<float>& values) {
     if (values.empty()) {
         return std::numeric_limits<float>::quiet_NaN();
     }
     return *std::min_element(values.begin(), values.end());
+}
+
+// Both helpers below report the fastest round of a sample set, which is the
+// estimate of the undisturbed hand-off: every disturbance on this platform - a
+// preemption, a migration, a frequency dip - can only lengthen a window.  They
+// differ in the guard around that minimum, because a same-core pair and a
+// cross-core pair fail in opposite directions.
+//
+// Same-core (SMT sibling) pair: the quiet value *is* the hand-off through the
+// shared L1D, so a guard below it is meaningless - the true value is the
+// smallest legal sample and pollution can only move it up.  If most rounds of
+// such a pair land on other cores, the median is lifted to 143 ns while the
+// rounds that did land on the sibling sit at 28.6 ns, and any cut below the
+// median decapitates exactly the value being measured.  This path therefore
+// takes the plain minimum.
+float sample_minimum_of(std::vector<float>& values) {
+    return minimum_of(values);
+}
+// Cross-core pair: no branch, but the placement monitor can miss the instant a
+// worker shares a physical core with its partner.  The line is then handed over
+// through L1 instead of L2 and the round reports a same-core latency, roughly a
+// third of the true value - not noise, but a different measurement, and one of
+// them drags a whole cell (a cross-cluster pair printed 26.6 ns while all of its
+// other rounds sat at 86-110 ns).  Such a round must fall below a good part of
+// the cell's own median, so rounds under this fraction of the median are
+// discarded: 0.5 was loose enough to keep a 62.5 ns round in a cell whose
+// median was 107.8 ns, 0.65 removes it and is still far below the 0.72-0.76
+// that legitimate rounds of a disturbed cell reach.
+constexpr float kCrossCoreFloorOfMedian = 0.65f;
+// A sample sits 10% under the 5th percentile only if it belongs to a different
+// population - the same-core cluster - and not to the fast end of this one.
+// A cell whose rounds are all legitimate therefore keeps its fastest round: on
+// the two devices the 5th percentile guard left every cell untouched, while the
+// median guard alone would have raised two legitimately fast cells by 3-7%.
+constexpr float kCrossCoreFloorOfP5 = 0.90f;
+// Floor of a cross-core cell: the tighter of the two guards.  The median guard
+// carries the rule, the 5th percentile guard only limits it when the cell
+// itself is bimodal, so a clean cell never loses a round to the floor.
+float cross_core_floor_ns(std::vector<float>& values) {
+    float floor_ns = kCrossCoreFloorOfMedian * median_of(values);
+    if (!values.empty()) {
+        const float p5_floor_ns = kCrossCoreFloorOfP5 * low_quantile_of(values, 0.05);
+        if (p5_floor_ns < floor_ns) {
+            floor_ns = p5_floor_ns;
+        }
+    }
+    return floor_ns;
+}
+// Cross-core minimum: the minimum over the rounds that clear the floor.
+float robust_minimum_of(std::vector<float>& values) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    const float floor_ns = cross_core_floor_ns(values);
+    float best = std::numeric_limits<float>::infinity();
+    for (const float value : values) {
+        if (value >= floor_ns && value < best) {
+            best = value;
+        }
+    }
+    if (!std::isfinite(best)) {
+        return *std::min_element(values.begin(), values.end());
+    }
+    return best;
 }
 
 // Low quantile of the round samples.  The minimum is the unbiased estimator
@@ -1754,9 +2863,12 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
                      bool high_qos = false, bool patient = false,
                      bool group_pin = false, bool reverse_start = false,
                      int desired1 = -1, int desired2 = -1,
-                     bool force_pair_qos = false) {
+                     bool force_pair_qos = false,
+                     bool relaxed_landing = false) {
     AtomicCell target1(owned_mode ? 1u : 0u);
     AtomicCell target2(0);
+    const auto pair_start = std::chrono::steady_clock::now();
+    g_pair_calls.fetch_add(1, std::memory_order_relaxed);
 
     StartGate gate;
 
@@ -1813,7 +2925,16 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
     // separate the stamp overhead from the hand-off, and huge ones would need
     // buffers beyond what this function should allocate, so stamp only inside
     // a sane range; everything outside falls back to the window value.
-    const bool use_stamps = iterations >= 8 && iterations <= (1ULL << 22);
+    //
+    // Disabled by default: the stamp vectors below are aggregated into
+    // round_forward/round_backward/round_window/round_landing_pair etc., yet
+    // none of those aggregates is ever read (dead output).  Each stamp also
+    // reads cntvct_el0 inside the per-hand-off timing window; on SoCs where
+    // that read is expensive (Kirin 9000SL: ~38 ns/read) it lifts the same-core
+    // cell from ~24 ns to ~67 ns (E3 experiment, 2026-12-05, see
+    // gh_work/e3_smt_artifact.md).
+    constexpr bool kPerHandoffStamps = false;
+    const bool use_stamps = kPerHandoffStamps && iterations >= 8 && iterations <= (1ULL << 22);
     std::vector<std::uint64_t> stamps1;
     std::vector<std::uint64_t> stamps2;
     if (use_stamps) {
@@ -1932,36 +3053,178 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
             thread2.join();
             PairOutcome outcome;
             outcome.aborted = false;
+            outcome.pin_attempts =
+                config1.pin_attempts + config2.pin_attempts;
+            outcome.pin_errno_valid = outcome.pin_attempts > 0;
+            outcome.pin_errno = config1.pin_errno != 0 ? config1.pin_errno
+                                                       : config2.pin_errno;
+            outcome.pin_failures =
+                (config1.affinity_ok.load(std::memory_order_acquire) ? 0 : 1) +
+                (config2.affinity_ok.load(std::memory_order_acquire) ? 0 : 1);
+            outcome.landed_a = config1.landing_cpu;
+            outcome.landed_b = config2.landing_cpu;
+            outcome.req_mask_a = config1.affinity_mask;
+            outcome.req_mask_b = config2.affinity_mask;
+            outcome.allowed_a = config1.pin_allowed;
+            outcome.allowed_b = config2.pin_allowed;
+            outcome.target_core_a = processor1;
+            outcome.target_core_b = processor2;
+            // Early return must preserve the same observability fields as the
+            // normal exit path (P7-E2), otherwise a direction that never
+            // pinned reports pinAttempts=0 next to a multi-second wallMs.
+            outcome.wall_ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - pair_start)
+                    .count();
             return outcome;
         }
 
         if (group_pin ||
             (processor1 == processor2 && exact1 >= 0 && exact2 >= 0)) {
-            const int landed1 = config1.landing_cpu;
-            const int landed2 = config2.landing_cpu;
-            // With two exact logical CPUs requested the two workers must also
-            // land in the requested order: a swapped landing would put the
-            // other direction's number into this cell.
+            // P8-F: judge the pair by /proc/<tid>/stat right now, not by the
+            // landing recorded at the end of the worker's pin loop.  On this
+            // kernel the two disagree often enough to reject pairs that are
+            // correctly placed, and the repair (rebind + re-probe) is far
+            // cheaper than throwing the pair away and starting two new
+            // threads.  With two exact logical CPUs requested the two workers
+            // must also land in the requested order: a swapped landing would
+            // put the other direction's number into this cell.
             const bool exact_pair = exact1 >= 0 && exact2 >= 0;
-            const bool distinct =
-                landed1 >= 0 && landed2 >= 0 && landed1 != landed2 &&
-                (exact_pair ? (landed1 == exact1 && landed2 == exact2)
-                            : (landing_matches(landed1, processor1, false) &&
-                               landing_matches(landed2, processor2, false)));
-            if (!distinct) {
-                OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
-                             "PAIRFAIL distinct p1=%{public}d p2=%{public}d land1=%{public}d land2=%{public}d a1=%{public}d a2=%{public}d",
-                             processor1, processor2, landed1, landed2,
-                             config1.affinity_ok.load(std::memory_order_acquire),
-                             config2.affinity_ok.load(std::memory_order_acquire));
-                abort_pair(gate, config1.rounds);
-                gate.cv.notify_all();
-                stop_monitor();
-                thread1.join();
-                thread2.join();
-                PairOutcome outcome;
-                outcome.aborted = false;
-                return outcome;
+            const int tid1 = config1.tid.load(std::memory_order_acquire);
+            const int tid2 = config2.tid.load(std::memory_order_acquire);
+            auto core_cpu_for = [](int core, int avoid) {
+                int siblings[8] = {};
+                const int count = read_smt_siblings(core, siblings, 8);
+                for (int index = 0; index < count; ++index) {
+                    if (siblings[index] != avoid &&
+                        read_physical_core_key(siblings[index]) == core) {
+                        return siblings[index];
+                    }
+                }
+                for (int index = 0; index < count; ++index) {
+                    if (read_physical_core_key(siblings[index]) == core) {
+                        return siblings[index];
+                    }
+                }
+                return core;
+            };
+            int landed1_now = config1.landing_cpu;
+            int landed2_now = config2.landing_cpu;
+            bool now_distinct = false;
+            for (int repair = 0; repair < 4 && !now_distinct; ++repair) {
+                const int live1 = probe_task_cpu(tid1);
+                const int live2 = probe_task_cpu(tid2);
+                if (live1 >= 0) {
+                    landed1_now = live1;
+                }
+                if (live2 >= 0) {
+                    landed2_now = live2;
+                }
+                const bool core1_ok =
+                    exact_pair ? landed1_now == exact1
+                               : landing_matches(landed1_now, processor1, false);
+                const bool core2_ok =
+                    exact_pair ? landed2_now == exact2
+                               : landing_matches(landed2_now, processor2, false);
+                now_distinct = landed1_now >= 0 && landed2_now >= 0 &&
+                               landed1_now != landed2_now && core1_ok &&
+                               core2_ok;
+                if (now_distinct) {
+                    break;
+                }
+                g_smt_collisions.fetch_add(1, std::memory_order_relaxed);
+                // Put an off-core worker back on its own core; split a pair
+                // that sits on one hardware thread onto the two siblings.
+                if (!core1_ok) {
+                    const int want =
+                        exact_pair ? exact1
+                                   : core_cpu_for(processor1, landed2_now);
+                    if (rebind_worker_tid(tid1, want) == want) {
+                        landed1_now = want;
+                    }
+                }
+                if (!core2_ok) {
+                    const int want =
+                        exact_pair ? exact2
+                                   : core_cpu_for(processor2, landed1_now);
+                    if (rebind_worker_tid(tid2, want) == want) {
+                        landed2_now = want;
+                    }
+                }
+                if (landed1_now >= 0 && landed1_now == landed2_now &&
+                    processor1 == processor2) {
+                    const int peer = smt_peer_of(landed1_now);
+                    if (peer >= 0 && rebind_worker_tid(tid2, peer) == peer) {
+                        landed2_now = peer;
+                    }
+                }
+                OH_LOG_Print(
+                    LOG_APP, LOG_INFO, kDomain, kTag,
+                    "PAIRSPLIT p1=%{public}d p2=%{public}d l1=%{public}d l2=%{public}d repair=%{public}d tid1=%{public}d tid2=%{public}d",
+                    processor1, processor2, landed1_now, landed2_now, repair,
+                    tid1, tid2);
+            }
+            config1.landing_cpu = landed1_now;
+            config2.landing_cpu = landed2_now;
+            {
+                if (!now_distinct) {
+                    const bool both_pinned =
+                        config1.affinity_ok.load(std::memory_order_acquire) &&
+                        config2.affinity_ok.load(std::memory_order_acquire);
+                    OH_LOG_Print(
+                        LOG_APP, LOG_WARN, kDomain, kTag,
+                        "PAIRFAIL distinct p1=%{public}d p2=%{public}d land1=%{public}d land2=%{public}d a1=%{public}d a2=%{public}d m1=%{public}d m2=%{public}d rb1=%{public}s rb2=%{public}s tries=%{public}d",
+                        processor1, processor2, landed1_now, landed2_now,
+                        config1.affinity_ok.load(std::memory_order_acquire),
+                        config2.affinity_ok.load(std::memory_order_acquire),
+                        config1.affinity_mask, config2.affinity_mask,
+                        config1.pin_allowed, config2.pin_allowed,
+                        config1.pin_attempts + config2.pin_attempts);
+                    abort_pair(gate, config1.rounds);
+                    gate.cv.notify_all();
+                    stop_monitor();
+                    thread1.join();
+                    thread2.join();
+                    PairOutcome outcome;
+                    outcome.aborted = false;
+                    // P8-D: this early return used to hand back a default
+                    // PairOutcome, which is exactly what produced
+                    // "pinAttempts=0 next to a 12 s wall".  It now carries the
+                    // same evidence as every other return path.
+                    outcome.pin_ok = both_pinned;
+                    outcome.pin_mask_rejected = !both_pinned;
+                    outcome.landing_conflict = both_pinned;
+                    outcome.pin_attempts =
+                        config1.pin_attempts + config2.pin_attempts;
+                    outcome.pin_errno_valid = outcome.pin_attempts > 0;
+                    outcome.pin_errno = config1.pin_errno != 0
+                                            ? config1.pin_errno
+                                            : config2.pin_errno;
+                    outcome.pin_failures =
+                        (config1.affinity_ok.load(std::memory_order_acquire)
+                             ? 0
+                             : 1) +
+                        (config2.affinity_ok.load(std::memory_order_acquire)
+                             ? 0
+                             : 1);
+                    outcome.landed_a = landed1_now;
+                    outcome.landed_b = landed2_now;
+                    outcome.req_mask_a = config1.affinity_mask;
+                    outcome.req_mask_b = config2.affinity_mask;
+                    outcome.allowed_a = config1.pin_allowed;
+                    outcome.allowed_b = config2.pin_allowed;
+                    outcome.target_core_a = processor1;
+                    outcome.target_core_b = processor2;
+                    outcome.landings_collided =
+                        (landed1_now == landed2_now) ? 1 : 0;
+                    outcome.na_reason = both_pinned ? "pin-landing-conflict"
+                                                   : "pin-mask-rejected";
+                    outcome.wall_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - pair_start)
+                            .count();
+                    return outcome;
+                }
             }
         }
 
@@ -2056,6 +3319,19 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
             return exact2 >= 0 ? exact2 : processor2;
         };
         int discarded_rounds = 0;
+        // Task-128 clock bookkeeping: the ramp gate's own drop counter, the
+        // rounds it admitted anyway for a starving call, the record-only
+        // "below band" count that never drops a round, and the per-round MHz
+        // distribution of the rounds this call keeps.
+        int clock_strict_drops = 0;
+        int clock_soft_accepts = 0;
+        int clock_below_band_rounds = 0;
+        std::vector<float> kept_mhz;
+        kept_mhz.reserve(static_cast<std::size_t>(config1.rounds));
+        // The reference clock the ramp gate compares against.  Declared with
+        // the other per-call bookkeeping, not inside the round loop, because
+        // the result is aggregated after the loop.
+        float clock_ref_mhz = 0.0f;
         for (int round = 0; round < config1.rounds; ++round) {
             if (abort_requested()) {
                 abort_pair(gate, config1.rounds);
@@ -2137,16 +3413,60 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
                 throw std::runtime_error("monotonic clock did not advance");
             }
 
+            const int landing1 = gate.round_landing[0];
+            const int landing2 = gate.round_landing[1];
+            // Task-128 landing policy (AL00U/AL10U device evidence): in group
+            // mode the kernel may widen a {CPU3,CPU4} mask to the whole cluster,
+            // so a cross-core worker lands on either sibling of either core.  A
+            // cross-core round is accepted when the two threads really sat on
+            // two different physical cores of the two labelled clusters, and
+            // dropped when they collapsed onto one core or drifted out of the
+            // cluster - mixing those in would report another cell's value.  A
+            // same-core (SMT) cell accepts the two siblings of its own core in
+            // either order: which sibling served the client is exactly what
+            // that cell measures, so the exact logical numbers are not required.
+            const bool cluster_pair =
+                group_pin && exact1 < 0 && exact2 < 0 && processor1 != processor2;
+            const bool sibling_pair =
+                group_pin && exact1 < 0 && exact2 < 0 && processor1 == processor2;
+            // Task-128 tier 2: relaxed sampling (only reached when a strict
+            // pass kept too few rounds) still requires two different physical
+            // cores, but drops the cluster requirement, so a mask the vendor
+            // kernel rewrote cannot leave the cell without a value.
+            const bool relaxed_pair =
+                relaxed_landing && group_pin && processor1 != processor2;
             const bool placed0 =
-                landing_matches(gate.round_landing[0], expected_landing(0),
-                                exact1 >= 0);
+                relaxed_pair
+                    ? landing1 >= 0
+                    : (cluster_pair
+                           ? landing_in_cluster(landing1, processor1)
+                           : (sibling_pair
+                                  ? (landing1 >= 0 &&
+                                     read_physical_core_key(landing1) ==
+                                         processor1)
+                                  : landing_matches(landing1,
+                                                    expected_landing(0),
+                                                    exact1 >= 0)));
             const bool placed1 =
-                landing_matches(gate.round_landing[1], expected_landing(1),
-                                exact2 >= 0);
+                relaxed_pair
+                    ? landing2 >= 0
+                    : (cluster_pair
+                           ? landing_in_cluster(landing2, processor2)
+                           : (sibling_pair
+                                  ? (landing2 >= 0 &&
+                                     read_physical_core_key(landing2) ==
+                                         processor2)
+                                  : landing_matches(landing2,
+                                                    expected_landing(1),
+                                                    exact2 >= 0)));
             const bool distinct_landing =
                 !group_pin ||
-                (gate.round_landing[0] >= 0 && gate.round_landing[1] >= 0 &&
-                 gate.round_landing[0] != gate.round_landing[1]);
+                (landing1 >= 0 && landing2 >= 0 &&
+                 (sibling_pair
+                      ? read_physical_core_key(landing1) ==
+                            read_physical_core_key(landing2)
+                      : read_physical_core_key(landing1) !=
+                            read_physical_core_key(landing2)));
             const bool clean_round =
                 monitor_violations.load(std::memory_order_acquire) ==
                 violations_before;
@@ -2159,8 +3479,85 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
             const bool wanted_landing =
                 (desired1 < 0 || gate.round_landing[0] == desired1) &&
                 (desired2 < 0 || gate.round_landing[1] == desired2);
+            // P1-9 rework 3 (task-128): measure_core_mhz() times a dependent
+            // add chain, so its result is instructions-per-cycle, not
+            // frequency (see 201-242).  The workers spin and bounce the same
+            // cache line across SMT siblings during and around the window, so
+            // a lower reading after the ramp is our own load, not a clock dip:
+            // the device measured 1790/1966 = 0.910 against a 0.90 threshold
+            // and dropped 370534 of 373869 rounds (99%).  Hence:
+            //  - kClockGateMode defaults to 0 (record only); 1 re-enables a
+            //    ramp gate for A/B experiments.
+            //  - even in mode 1 only the first kClockRampRounds rounds of a
+            //    pair are judged: a cluster ramp is a millisecond transient.
+            //  - the reference is the single-threaded reading taken before the
+            //    round loop (round_mhz_before), never the ratcheting per-CPU
+            //    peak, so one hot reading cannot raise the bar for later rounds.
+            //  - a starving call (fewer than kMinKeptRounds samples with clock
+            //    as the only drop cause) accepts the round and counts a clock
+            //    soft accept instead of losing the cell.
+            // Per-round MHz is still collected for the diag report, and
+            // clock_core_peak_mhz stays as telemetry only.
+            const float round_mhz = static_cast<float>(
+                std::max(gate.round_mhz[0], gate.round_mhz[1]));
+            clock_ref_mhz = 0.0f;
+            bool clock_reject = false;
+            bool clock_below_band = false;
+            if (kClockGateMode == 1 && round < kClockRampRounds) {
+                for (int slot = 0; slot < 2 && !clock_reject; ++slot) {
+                    const float slot_mhz = static_cast<float>(gate.round_mhz[slot]);
+                    const int slot_cpu = gate.round_landing[slot];
+                    if (slot_mhz <= 0.0f || slot_cpu < 0 ||
+                        slot_cpu >= SharedState::kClockMaxCpu) {
+                        continue;
+                    }
+                    const int before_mhz = gate.round_mhz_before[slot];
+                    if (before_mhz <= 0) {
+                        continue;
+                    }
+                    clock_ref_mhz = std::max(clock_ref_mhz,
+                                             static_cast<float>(before_mhz));
+                    if (slot_mhz < kClockRampBand * static_cast<float>(before_mhz)) {
+                        clock_reject = true;
+                    }
+                }
+            }
+            // Record-only telemetry: the highest clock each landing CPU has
+            // shown in this run (reset at run_matrix entry).
+            for (int slot = 0; slot < 2; ++slot) {
+                const float slot_mhz = static_cast<float>(gate.round_mhz[slot]);
+                const int slot_cpu = gate.round_landing[slot];
+                if (slot_mhz <= 0.0f || slot_cpu < 0 ||
+                    slot_cpu >= SharedState::kClockMaxCpu) {
+                    continue;
+                }
+                int core_peak = g_shared.clock_core_peak_mhz[slot_cpu].load(
+                    std::memory_order_relaxed);
+                if (slot_mhz > static_cast<float>(core_peak)) {
+                    core_peak = static_cast<int>(slot_mhz);
+                    g_shared.clock_core_peak_mhz[slot_cpu].store(
+                        core_peak, std::memory_order_relaxed);
+                }
+                if (clock_ref_mhz <= 0.0f) {
+                    clock_ref_mhz = static_cast<float>(core_peak);
+                }
+                if (static_cast<float>(core_peak) > 0.0f &&
+                    slot_mhz < kClockBandRecord * static_cast<float>(core_peak)) {
+                    clock_below_band = true;
+                }
+            }
+            if (clock_reject) {
+                const bool only_clock_drops =
+                    clock_strict_drops >= discarded_rounds;
+                if (samples.size() < kMinKeptRounds && only_clock_drops) {
+                    clock_reject = false;
+                    ++clock_soft_accepts;
+                    g_shared.clock_soft_accepts.fetch_add(1,
+                                                          std::memory_order_relaxed);
+                }
+            }
             if (placed0 && placed1 && distinct_landing && clean_round &&
-                wanted_landing) {
+                wanted_landing && !clock_reject) {
                 if (round > 0) {
                     const float sample_ns = static_cast<float>(
                         static_cast<double>(end - start) /
@@ -2168,6 +3565,16 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
                     samples.push_back(sample_ns);
                     landings.emplace_back(gate.round_landing[0],
                                           gate.round_landing[1]);
+                    if (round_mhz > 0.0f) {
+                        kept_mhz.push_back(round_mhz);
+                    }
+                    if (round_mhz > 0.0f) {
+                        g_shared.clock_mhz_sum.fetch_add(
+                            static_cast<long long>(round_mhz),
+                            std::memory_order_relaxed);
+                        g_shared.clock_mhz_count.fetch_add(
+                            1, std::memory_order_relaxed);
+                    }
                     if (use_stamps) {
                         // Spec 9A: reconstruct the two per-hand-off directions
                         // from this round's stamps.  Worker 1 stamps its k-th
@@ -2302,6 +3709,12 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
                 }
             } else {
                 ++discarded_rounds;
+                if (clock_reject) {
+                    ++clock_strict_drops;
+                    g_shared.clock_dips.fetch_add(1, std::memory_order_relaxed);
+                } else if (clock_below_band) {
+                    ++clock_below_band_rounds;
+                }
                 if (kLogRounds) {
                     OH_LOG_Print(LOG_APP, LOG_DEBUG, kDomain, kTag,
                                  "ROUNDDROP p1=%{public}d p2=%{public}d round=%{public}d land1=%{public}d land2=%{public}d clean=%{public}d",
@@ -2315,14 +3728,33 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
         stop_monitor();
         thread1.join();
         thread2.join();
+        g_shared.discarded_rounds.fetch_add(discarded_rounds,
+                                           std::memory_order_relaxed);
         PairOutcome outcome;
         // Every disturbance on this platform only ever makes a window longer:
         // preemption, an interrupt, a migration or a clock ramp all add time to
         // a round and never subtract from it.  The minimum over many short
-        // rounds is therefore the estimate of the undisturbed hand-off.  A low
-        // quantile was tried instead and is strictly worse - it discards
-        // exactly the cleanest rounds, so it can only report a larger value.
-        float landing_ns = minimum_of(samples);
+        // rounds is therefore the estimate of the undisturbed hand-off: the
+        // plain minimum for a same-core pair, which nothing can undercut, and
+        // the floor-guarded minimum for a cross-core pair, where a round that
+        // silently landed on the sibling would otherwise report the same-core
+        // value.  Only a same-core pair comes out that low, so a cross-core
+        // result below the machine's own sibling hand-off is impossible and is
+        // raised to it.
+        // (A low quantile was tried instead of the minimum and is strictly
+        // worse - it discards exactly the cleanest rounds, so it can only
+        // report a larger value.  low_quantile_of() now feeds the p5 column of
+        // PAIRSAMPLES and the p5 cap of cross_core_floor_ns(), nothing else.)
+        const bool same_core = processor1 == processor2;
+        float landing_ns = sample_minimum_of(samples);
+        if (!same_core && !samples.empty()) {
+            landing_ns = robust_minimum_of(samples);
+            const float sibling_ns =
+                g_sibling_latency_ns.load(std::memory_order_relaxed);
+            if (sibling_ns > 0.0f && landing_ns < sibling_ns) {
+                landing_ns = sibling_ns;
+            }
+        }
         // Informational only: the sibling combination the scheduler used most
         // often for this pair.
         int landing_l1 = -1;
@@ -2344,6 +3776,10 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
         }
         outcome.latency_ns = landing_ns;
         outcome.median_ns = samples.empty() ? landing_ns : median_of(samples);
+        // Unfloored minimum of the same samples: kept in the result so a log
+        // records the value the estimator above deliberately rejected.
+        outcome.sample_min_ns =
+            samples.empty() ? landing_ns : minimum_of(samples);
         if (processor1 == processor2 && !std::isnan(landing_ns)) {
             const float previous =
                 g_sibling_latency_ns.load(std::memory_order_relaxed);
@@ -2352,10 +3788,108 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
             }
         }
         const bool enough_samples = samples.size() >= kMinKeptRounds;
-        outcome.affinity_ok =
+        // P1-10 / quality: how many rounds survived and how finely they
+        // resolve the value.  Samples are put on a 0.001 ns grid before they
+        // are de-duplicated so two rounds that differ only in float rounding
+        // count as one level and cannot fake a fine clock.
+        outcome.kept = samples.size();
+        g_shared.kept_rounds.fetch_add(static_cast<int>(samples.size()),
+                                       std::memory_order_relaxed);
+        {
+            std::vector<float> levels(samples.size());
+            for (std::size_t index = 0; index < samples.size(); ++index) {
+                levels[index] = std::round(samples[index] * 1000.0f);
+            }
+            std::sort(levels.begin(), levels.end());
+            levels.erase(std::unique(levels.begin(), levels.end()),
+                         levels.end());
+            outcome.levels = static_cast<int>(levels.size());
+            float quantum = 0.0f;
+            for (std::size_t index = 1; index < levels.size(); ++index) {
+                const float gap = levels[index] - levels[index - 1];
+                if (gap > 0.0f && (quantum <= 0.0f || gap < quantum)) {
+                    quantum = gap;
+                }
+            }
+            // Reported back in ns, the unit the rest of the estimator uses.
+            outcome.quantum_ns = quantum > 0.0f ? quantum / 1000.0f : 0.0f;
+        }
+        outcome.pin_ok =
             config1.affinity_ok.load(std::memory_order_acquire) &&
-            config2.affinity_ok.load(std::memory_order_acquire) &&
-            enough_samples;
+            config2.affinity_ok.load(std::memory_order_acquire);
+        outcome.thin = !enough_samples && !samples.empty();
+        outcome.affinity_ok = outcome.pin_ok && enough_samples;
+        // Two different pin failures, kept apart because they have different
+        // causes: the mask readback was refused/rewritten (errno, or the
+        // allowed set spans another core) versus the readback was fine but the
+        // thread really ran on another physical core (the device log's
+        // "pinned physical=3 mask=-103 actual=6" case).
+        // Task-128: a group mask may be widened by the vendor kernel to the
+        // whole cluster, so a landing on another core of the same cluster is a
+        // dropped round (see the acceptance block above), not a dead pair.
+        // Classifying it as a mismatch made every cluster pair non-retryable
+        // after the first round (AL00U: 54 cells N/A, retryWasteMs 181111 vs
+        // the 90000 ms cap).  Only a single-CPU (exact) pin can prove a landing
+        // mismatch, so group mode leaves the verdict to the per-round filter.
+        const bool group_mode = config1.group_pin || config2.group_pin;
+        outcome.pin_landing_mismatch =
+            !group_mode &&
+            ((config1.pin_errno == 0 && config1.landing_cpu >= 0 &&
+              read_physical_core_key(config1.landing_cpu) !=
+                  config1.physical_core) ||
+             (config2.pin_errno == 0 && config2.landing_cpu >= 0 &&
+              read_physical_core_key(config2.landing_cpu) !=
+                  config2.physical_core));
+        outcome.pin_mask_rejected =
+            !outcome.pin_ok && !outcome.pin_landing_mismatch;
+        // Diagnostics (cl-diag-3): timing, pin evidence, landing and clock for
+        // this attempt.  Filled unconditionally; only the diag report copies
+        // them out, so the cost is a handful of stores on an object that is
+        // already being built.
+        outcome.wall_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - pair_start)
+                .count();
+        outcome.iterations_used = static_cast<long long>(iterations);
+        outcome.pin_attempts = config1.pin_attempts + config2.pin_attempts;
+        outcome.pin_errno_valid = outcome.pin_attempts > 0;
+        outcome.pin_errno = config1.pin_errno != 0 ? config1.pin_errno
+                                                   : config2.pin_errno;
+        outcome.pin_failures =
+            (config1.affinity_ok.load(std::memory_order_acquire) ? 0 : 1) +
+            (config2.affinity_ok.load(std::memory_order_acquire) ? 0 : 1);
+        outcome.landed_a = landing_l1;
+        outcome.landed_b = landing_l2;
+        outcome.req_mask_a = config1.affinity_mask;
+        outcome.req_mask_b = config2.affinity_mask;
+        outcome.allowed_a = config1.pin_allowed;
+        outcome.allowed_b = config2.pin_allowed;
+        outcome.target_core_a = processor1;
+        outcome.target_core_b = processor2;
+        outcome.mhz_before =
+            std::max(gate.round_mhz_before[0], gate.round_mhz_before[1]);
+        outcome.mhz_after =
+            std::max(gate.round_mhz_after[0], gate.round_mhz_after[1]);
+        outcome.mhz_during = outcome.mhz_before;
+        if (!round_mhz_min.empty()) {
+            outcome.mhz_during = *std::min_element(round_mhz_min.begin(),
+                                                  round_mhz_min.end());
+        }
+        outcome.discarded_rounds = discarded_rounds;
+        {
+            ClockStats& stats = outcome.clock;
+            stats.drops_strict = clock_strict_drops;
+            stats.drops_relaxed = clock_below_band_rounds;
+            stats.soft_accepts = clock_soft_accepts;
+            stats.ref_peak_mhz = clock_ref_mhz;
+            if (!kept_mhz.empty()) {
+                std::vector<float> sorted = kept_mhz;
+                std::sort(sorted.begin(), sorted.end());
+                stats.slot_min_mhz = sorted.front();
+                stats.slot_max_mhz = sorted.back();
+                stats.slot_med_mhz = sorted[sorted.size() / 2];
+            }
+        }
         if (!enough_samples && !samples.empty()) {
             OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
                          "PAIRTHIN p1=%{public}d p2=%{public}d kept=%{public}d need=%{public}d",
@@ -2369,21 +3903,23 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
                      gate.round_landing[1]);
         if (!samples.empty()) {
             OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
-                         "PAIRSAMPLES p1=%{public}d p2=%{public}d l1=%{public}d l2=%{public}d ln=%{public}d n=%{public}d min=%{public}.1f p5=%{public}.1f med=%{public}.1f max=%{public}.1f",
+                         "PAIRSAMPLES p1=%{public}d p2=%{public}d l1=%{public}d l2=%{public}d ln=%{public}d n=%{public}d min=%{public}.1f rawmin=%{public}.1f p5=%{public}.1f med=%{public}.1f max=%{public}.1f smin=%{public}.1f",
                          processor1, processor2, landing_l1, landing_l2,
                          landing_n,
                          static_cast<int>(samples.size()),
+                         static_cast<double>(landing_ns),
                          static_cast<double>(minimum_of(samples)),
                          static_cast<double>(low_quantile_of(samples, 0.05)),
                          static_cast<double>(median_of(samples)),
-                         static_cast<double>(*std::max_element(samples.begin(), samples.end())));
+                         static_cast<double>(*std::max_element(samples.begin(), samples.end())),
+                         static_cast<double>(outcome.sample_min_ns));
         }
         if (cpu_topology().is_prime_physical(processor1) ||
             cpu_topology().is_prime_physical(processor2)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
                          "PAIRCLOCK p1=%{public}d p2=%{public}d min=%{public}.1f med=%{public}.1f mhz1a=%{public}u mhz1b=%{public}u mhz2a=%{public}u mhz2b=%{public}u",
                          processor1, processor2,
-                         static_cast<double>(minimum_of(samples)),
+                         static_cast<double>(landing_ns),
                          static_cast<double>(median_of(samples)),
                          gate.round_mhz_before[0], gate.round_mhz_after[0],
                          gate.round_mhz_before[1], gate.round_mhz_after[1]);
@@ -2396,12 +3932,19 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
                     continue;
                 }
                 std::vector<float> combo_samples = combo.second;
+                // The landing pair decides which guard applies: two siblings of
+                // one physical core is a same-core hand-off in disguise and
+                // keeps the plain minimum, anything else is cross-core.
+                const bool combo_same_core = combo.first.first == combo.first.second;
+                const float combo_min_ns =
+                    combo_same_core ? sample_minimum_of(combo_samples)
+                                    : robust_minimum_of(combo_samples);
                 OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
                              "PAIRCOMBO p1=%{public}d p2=%{public}d l1=%{public}d l2=%{public}d n=%{public}d min=%{public}.1f med=%{public}.1f",
                              processor1, processor2, combo.first.first,
                              combo.first.second,
                              static_cast<int>(combo_samples.size()),
-                             static_cast<double>(minimum_of(combo_samples)),
+                             static_cast<double>(combo_min_ns),
                              static_cast<double>(median_of(combo_samples)));
             }
         }
@@ -2424,6 +3967,11 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
                          monitor_ok.load(std::memory_order_acquire),
                          static_cast<double>(outcome.latency_ns));
         }
+        // Placement-monitor violations are counted per round inside the
+        // call; roll the run total here, once per call instead of per round.
+        g_shared.violations.fetch_add(
+            monitor_violations.load(std::memory_order_relaxed),
+            std::memory_order_relaxed);
         outcome.aborted = false;
         return outcome;
     } catch (...) {
@@ -2474,6 +4022,7 @@ bool run_thread_pairs(std::uint64_t iterations, std::uint64_t runs,
         const bool pair_qos =
             cpu_topology().is_prime_physical(binding.physical);
         for (int attempt = 0; attempt < 10 && std::isnan(best); ++attempt) {
+            RetryWasteTimer pair_waste;
             PairOutcome outcome =
                 run_pair(binding.physical, binding.physical, group_mask, group_mask,
                          pair_iters, 1, owned_mode, first, second, pair_qos, true);
@@ -2488,6 +4037,7 @@ bool run_thread_pairs(std::uint64_t iterations, std::uint64_t runs,
         // group mask and keep the attempt only when they land on different
         // hardware threads of the same physical core.
         for (int attempt = 0; attempt < 10 && std::isnan(best); ++attempt) {
+            RetryWasteTimer pair_waste;
             PairOutcome outcome =
                 run_pair(binding.physical, binding.physical, group_mask, group_mask,
                          pair_iters, 1, owned_mode, -1, -1, pair_qos, true, true,
@@ -2795,9 +4345,85 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
     const int pass_total = total_pairs * 2;
     g_shared.total.store(pass_total, std::memory_order_relaxed);
     g_shared.done.store(0, std::memory_order_relaxed);
+    // Retry-waste budget (P0-3 rework).  Reset per run: the counter describes
+    // this run only.  Nothing below can forfeit a cell - an exhausted budget
+    // only stops further retries of a direction, and that direction is then
+    // reported as N/A instead of being retried forever.
+    g_retry_waste_ns.store(0, std::memory_order_relaxed);
+    // Process-wide latches describe one run, never the process lifetime (P0-2).
+    // All three used to be set-only: one run that crossed the retry-waste
+    // threshold left every later run frugal (8 attempts / 700 ms instead of
+    // 24 / 2.5 s), one high clock reading raised that CPU's peak for good so
+    // the 90% gate then dropped every round of the next run, and the soft
+    // accept counter reported a cumulative history in this run's quality
+    // string.
+    g_frugal_mode.store(false, std::memory_order_relaxed);
+    g_pin_soft_accepts.store(0, std::memory_order_relaxed);
+    for (int cpu = 0; cpu < SharedState::kClockMaxCpu; ++cpu) {
+        g_shared.clock_core_peak_mhz[cpu].store(0, std::memory_order_relaxed);
+    }
+    g_shared.clock_peak_mhz.store(0.0f, std::memory_order_relaxed);
+    g_shared.recovery_failed_cells.store(0, std::memory_order_relaxed);
+    g_shared.pin_landing_mismatch_cells.store(0, std::memory_order_relaxed);
+    g_shared.pin_mask_rejected_cells.store(0, std::memory_order_relaxed);
+    g_shared.pin_conflict_cells.store(0, std::memory_order_relaxed);
+    g_pair_calls.store(0, std::memory_order_relaxed);
+    g_smt_collisions.store(0, std::memory_order_relaxed);
+    clear_final_conflicts();
+    // P9-B: the run window starts here, so setup (counter clears, warmup,
+    // topology probes, pair-order build) is part of elapsedMs and has its own
+    // stage field.  Every stage counter describes this run only.
+    const long long diag_run_t0_ns = steady_now_ns();
+    g_diag_stage_setup_ms.store(0, std::memory_order_relaxed);
+    g_diag_stage_pin_wait_ms.store(0, std::memory_order_relaxed);
+    g_diag_stage_measure_ms.store(0, std::memory_order_relaxed);
+    g_diag_stage_recovery_ms.store(0, std::memory_order_relaxed);
+    g_diag_stage_slow_plateau_ms.store(0, std::memory_order_relaxed);
+    g_diag_stage_cooldown_ms.store(0, std::memory_order_relaxed);
+    g_diag_stage_other_ms.store(0, std::memory_order_relaxed);
+    g_diag_clock_peak_mhz.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        g_diag_na_source = 0;
+        g_diag_cells.clear();
+        g_diag_timeline.clear();
+        g_diag_mode = thread_mode ? "thread" : "core";
+        g_diag_n = n;
+        g_diag_iterations = static_cast<long long>(iterations);
+        g_diag_runs = static_cast<long long>(runs);
+        g_diag_started_ms = diag_run_t0_ns / 1000000;
+        g_diag_ended_ms = 0;
+        g_diag_aborted = false;
+        g_diag_ran = true;
+    }
+    diag_timeline("run-start", "pairs=" + std::to_string(total_pairs));
+    // Budget/quality counters describe this run, not a cumulative history.
+    g_shared.budget_skips.store(0, std::memory_order_relaxed);
+    g_shared.quality_flags.store(0, std::memory_order_relaxed);
+    g_shared.na_cells.store(0, std::memory_order_relaxed);
+    g_shared.single_side_na.store(0, std::memory_order_relaxed);
+    g_shared.both_side_na.store(0, std::memory_order_relaxed);
+    g_shared.thin_cells.store(0, std::memory_order_relaxed);
+    g_shared.relaxed_cells.store(0, std::memory_order_relaxed);
+    g_shared.very_low_cells.store(0, std::memory_order_relaxed);
+    g_shared.pin_failed_cells.store(0, std::memory_order_relaxed);
+    g_shared.clock_dips.store(0, std::memory_order_relaxed);
+    g_shared.discarded_rounds.store(0, std::memory_order_relaxed);
+    // Task-128: the clock soft-accept counter describes this run, not the
+    // process lifetime, so it is cleared with the other per-run clock state.
+    g_shared.clock_soft_accepts.store(0, std::memory_order_relaxed);
+    g_shared.violations.store(0, std::memory_order_relaxed);
+    g_shared.kept_rounds.store(0, std::memory_order_relaxed);
+    g_shared.clock_mhz_sum.store(0, std::memory_order_relaxed);
+    g_shared.clock_mhz_count.store(0, std::memory_order_relaxed);
+    g_shared.clock_kept_mean_mhz.store(0.0f, std::memory_order_relaxed);
 
     int pass_pass = 0;
     bool aborted = false;
+    // Wall-clock backstop (P1-5): measured from the start of the matrix so the
+    // 600 s covers the whole run, not just the pair loops.
+    const long long run_started_ns = steady_now_ns();
+    bool backstop_hit = false;
     // Whole-run FASTKit performance scene: last-resort, in-app way to keep
     // the prime cluster reachable without any touch interaction.
     FastHintScope fast_hint(7 /* ANIMATION */, 3 /* LONG */);
@@ -2867,6 +4493,14 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                              return first_parked && !second_parked;
                          });
     }
+    // P9-B: setup ends when the pair loop opens.
+    const long long diag_loop_start_ns = steady_now_ns();
+    {
+        const long long diag_setup_ms =
+            (diag_loop_start_ns - diag_run_t0_ns) / 1000000;
+        g_diag_stage_setup_ms.store(diag_setup_ms, std::memory_order_relaxed);
+        diag_timeline("phase-setup", "ms=" + std::to_string(diag_setup_ms));
+    }
     try {
         for (int pass = 0; pass < 2 && !aborted; ++pass) {
         for (const std::pair<int, int>& pair_index : pair_order) {
@@ -2876,6 +4510,21 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 aborted = true;
                 break;
             }
+            if (wall_clock_backstop_hit(run_started_ns)) {
+                // End this pass gracefully: every cell that was not measured
+                // keeps the -1.0f sentinel and is reported as N/A instead of
+                // the run hanging on a device that never opens a window.
+                backstop_hit = true;
+                g_shared.quality_flags.fetch_or(kQualityBudget,
+                                                std::memory_order_relaxed);
+                break;
+            }
+            // No cell is ever forfeited up front: the retry-waste budget only
+            // stops retries inside one direction (see within_budget below), so
+            // every pair is still measured at least once.  A slow but healthy
+            // device therefore completes its whole matrix no matter how long
+            // the run takes; only a pathological one gives up on retries, and
+            // that shows up as N/A with reason "retry-waste-budget".
             // Thread mode distinguishes two cases.  SMT siblings of one
             // physical core must be pinned exactly, because that is the only
             // way to measure a same-core thread pair.  For two different
@@ -2908,14 +4557,28 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 // cores under load, which is what made T4/T5 return N/A.
                 pair_qos = true;
                 if (same_physical) {
-                    // Same-core SMT siblings: try to pin each logical thread
-                    // exactly.  If the scheduler refuses one sibling, fall
-                    // back to the group mask and require two distinct landings.
-                    pair_group = false;
-                    exact1 = cpus[row];
-                    exact2 = cpus[column];
-                    pair_mask1 = cpus[row];
-                    pair_mask2 = cpus[column];
+                    // Same-core SMT siblings (P6-C).  An exact logical-CPU
+                    // pin is what the mid-cluster pairs can honour, but the
+                    // vendor scheduler rewrites a single-CPU mask on the
+                    // prime core: it parks the whole prime cluster and
+                    // redirects the affinity request to a mid core, so
+                    // "landing == CPU 7" never came true and the prime pair
+                    // (7,8) was the last N/A cell (forward:
+                    // pin-mask-rejected after 12183 ms of window waiting,
+                    // while (3,4)/(5,6) measured normally).  A prime
+                    // same-core pair therefore asks for the whole SMT group
+                    // and lets the per-round landing rule require two
+                    // distinct siblings of that one physical core
+                    // (run_pair sibling_pair mode): still a same-core SMT
+                    // hand-off, without demanding a logical CPU the kernel
+                    // refuses to expose.
+                    const bool prime_smt =
+                        cpu_topology().is_prime_physical(physical_row);
+                    pair_group = prime_smt;
+                    exact1 = prime_smt ? -1 : cpus[row];
+                    exact2 = prime_smt ? -1 : cpus[column];
+                    pair_mask1 = prime_smt ? group_mask1 : cpus[row];
+                    pair_mask2 = prime_smt ? group_mask2 : cpus[column];
                     pair_runs = kSamplesPerDirection;
                     pair_iters = std::min<std::uint64_t>(
                         iterations,
@@ -2958,32 +4621,27 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                     ? (same_physical ? (prime_pair ? 40 : 20)
                                      : (prime_pair ? 40 : 8))
                     : (is_prime_index(row) ? 2 : 0);
-            // Wall-clock budget for one direction of one pair.  A pair whose
-            // pin window is closed used to run through every retry ladder with
-            // 10-20 ms of sleep per attempt and held the matrix for ten
-            // seconds, which is what looked like a hang on a cold start.  The
-            // budget keeps a pathological pair at a few seconds and lets the
-            // remaining cells finish; the ladders below stop as soon as it is
-            // exhausted.
-            const auto direction_start = std::chrono::steady_clock::now();
-            const auto within_budget = [&direction_start]() {
-                return std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::steady_clock::now() - direction_start)
-                           .count() < 4000;
+            // Per-direction allowance (P0-3 rework 2): the retry ladders below
+            // stop on this direction's own allowance only.  Before this change
+            // one unpinnable pair could burn the 90 s run-wide waste budget and
+            // every cell behind it then failed its first probe and was reported
+            // as a budget skip - 72 of 72 cells on the device.  The initial
+            // run_pair() is never charged to the allowance, so every direction
+            // is still measured at least once.
+            DirectionAllowance allowance;
+            const auto within_budget = [&allowance]() {
+                ++allowance.attempts_used;
+                return allowance.allows_retry();
             };
             // Same-core prime pair: the whole prime cluster is parked while the
             // system thinks nothing is happening, and a parked cluster rewrites
             // every affinity request to a mid core - that is why the pair is
             // measurable while the screen is being touched and N/A when the run
-            // is left alone.  Generate the missing load ourselves: unpinned
-            // spinners keep the cluster online for the duration of the pair.
-            // They are unpinned on purpose - a pinned thread cannot be migrated
-            // onto a core that is still offline.
+            // is left alone.  The unpinned spinner burst that was supposed to
+            // generate the missing load is compiled out (kPrimeBurstThreads ==
+            // 0), and its 400 ms pause was pure wall clock: start(0) launches no
+            // thread, so every same-core prime pair paid 0.4 s for nothing.
             PrimeBurst burst;
-            if (thread_mode && same_physical && prime_pair) {
-                burst.start(kPrimeBurstThreads);
-                std::this_thread::sleep_for(std::chrono::milliseconds(400));
-            }
             const auto measure_direction = [&](bool reverse) {
                 const int proc_a = reverse ? physical_column : physical_row;
                 const int proc_b = reverse ? physical_row : physical_column;
@@ -2993,10 +4651,27 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 const int exact_b = reverse ? exact1 : exact2;
                 const int group_a = reverse ? group_mask2 : group_mask1;
                 const int group_b = reverse ? group_mask1 : group_mask2;
-                // Thread-level cross-core cells name one logical CPU each; in
-                // group mode the worker may land on either SMT sibling, so the
-                // round filter keeps only the rounds that ran on the CPU this
-                // cell is labelled with.
+                const auto direction_start =
+                    std::chrono::steady_clock::now();
+                const long long direction_waste0 = retry_waste_ms();
+                const int pair_calls0 =
+                    g_pair_calls.load(std::memory_order_relaxed);
+                const int collisions0 =
+                    g_smt_collisions.load(std::memory_order_relaxed);
+                long long window_wait_ms = 0;
+                int coarse_steps = 0;
+                // Task-128 regression analysis (two builds on the same two
+                // phones): the old build measured 144/144 cells (AL10U 48.7 s,
+                // N/A=0) with desired_a/desired_b hard-wired to -1; the build
+                // that filtered each round on the labelled logical CPU turned
+                // that into 208.58 s / N/A=55 (AL10U) and 206.58 s / N/A=54
+                // (AL00U, which already had 54 before), because the vendor
+                // kernel widens a {CPU3,CPU4} mask to the whole cluster, so a
+                // round almost never lands on the exact logical number.  The
+                // -1 default is therefore restored: run_pair() now accepts
+                // either sibling of the labelled core (and, in group mode, a
+                // different core of the labelled cluster) and rejects only a
+                // landing outside the cluster.  No per-logical-CPU filter.
                 const int desired_a = -1;
                 const int desired_b = -1;
                 PairOutcome result =
@@ -3008,9 +4683,10 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 // handful of patient retries turns that into a reliable pin
                 // without changing what is measured.
                 for (int retry = 0;
-                     retry < retry_limit && !result.affinity_ok &&
+                     retry < retry_limit && !result.affinity_ok && !result.pin_landing_mismatch &&
                      within_budget();
                      ++retry) {
+                    RetryWasteTimer ladder_waste;
                     // Spacing the attempts a little further apart gives the
                     // vendor scheduler time to reopen a window instead of
                     // hammering the same closed one 40 times in a row.  The gap
@@ -3027,6 +4703,47 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                                       desired_a, desired_b,
                                       same_physical && retry >= 4);
                 }
+                // P1-10: a coarse clock leaves every round on a lattice and the
+                // minimum then reports a lattice point.  The window value is
+                // (ticks) / (2 * iterations), so doubling the exchange count
+                // halves the resolution step and costs exchange time only -
+                // no extra pin, no extra window.  Bounded by the run deadline,
+                // the per-direction budget and a hard cap, and only a coarse
+                // result ever pays for it.
+                for (int step = 0;
+                     step < kAdaptiveMaxSteps && result.affinity_ok &&
+                     pair_iters < kAdaptiveMaxIterations && within_budget() &&
+                     coarse_clock_result(result);
+                     ++step) {
+                    RetryWasteTimer ladder_waste;
+                    ++coarse_steps;
+                    pair_iters = std::min<std::uint64_t>(kAdaptiveMaxIterations,
+                                                        pair_iters * 2);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
+                                 "PAIRCOARSE p1=%{public}d p2=%{public}d iters=%{public}d step=%{public}d quantum=%{public}.3f lat=%{public}.1f",
+                                 proc_a, proc_b, static_cast<int>(pair_iters),
+                                 step, static_cast<double>(result.quantum_ns),
+                                 static_cast<double>(result.latency_ns));
+                    const PairOutcome finer =
+                        run_pair(proc_a, proc_b, mask_a, mask_b, pair_iters,
+                                 pair_runs, owned_mode, exact_a, exact_b,
+                                 pair_qos, pair_patient, pair_group,
+                                 (step & 1) != 0, desired_a, desired_b);
+                    if (finer.aborted) {
+                        return finer;
+                    }
+                    if (!finer.affinity_ok || std::isnan(finer.latency_ns)) {
+                        continue;
+                    }
+                    // Keep the faster window, exactly like the slow-plateau
+                    // loop: the estimate is the minimum over windows.
+                    if (finer.latency_ns < result.latency_ns) {
+                        result = finer;
+                    } else {
+                        result.quantum_ns = finer.quantum_ns;
+                        result.levels = finer.levels;
+                    }
+                }
                 // Last-resort exact pin for the prime core.  The group mask
                 // above lets the vendor scheduler use either SMT sibling, but
                 // on some launches the scheduler rewrites the whole group mask
@@ -3035,12 +4752,14 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 // every group mask has failed, so it cannot slow down the
                 // normal path.
                 if (thread_mode && !same_physical && prime_pair &&
-                    !result.affinity_ok) {
+                    !result.affinity_ok &&
+                    !result.pin_landing_mismatch) {
                     const int thread_a = reverse ? cpus[column] : cpus[row];
                     const int thread_b = reverse ? cpus[row] : cpus[column];
                     for (int retry = 0;
-                         retry < 24 && !result.affinity_ok && within_budget();
+                         retry < 24 && !result.affinity_ok && !result.pin_landing_mismatch && within_budget();
                          ++retry) {
+                        RetryWasteTimer ladder_waste;
                         std::this_thread::sleep_for(
                             std::chrono::milliseconds(4));
                         result = run_pair(proc_a, proc_b, thread_a, thread_b,
@@ -3064,11 +4783,14 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 // smaller of the two is the same estimator one level up: the
                 // minimum over windows instead of over rounds.  It costs one
                 // more pin per direction, not more exchanges per window.
+                const long long diag_slow_start_ns = steady_now_ns();
                 for (int window = 0;
                      window < kPrimeExtraWindows && result.affinity_ok &&
                      prime_pair && !same_physical &&
-                     result.latency_ns > slow_plateau_threshold();
+                     result.latency_ns > slow_plateau_threshold() &&
+                     within_budget();
                      ++window) {
+                    RetryWasteTimer ladder_waste;
                     OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
                                  "PAIRSLOW p1=%{public}d p2=%{public}d win=%{public}d lat=%{public}.1f",
                                  proc_a, proc_b, window,
@@ -3084,6 +4806,9 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                                  pair_qos, pair_patient, pair_group,
                                  (window & 1) != 0, desired_a, desired_b);
                     if (fresh.aborted) {
+                        g_diag_stage_slow_plateau_ms.fetch_add(
+                            (steady_now_ns() - diag_slow_start_ns) / 1000000,
+                            std::memory_order_relaxed);
                         return fresh;
                     }
                     if (!fresh.affinity_ok || std::isnan(fresh.latency_ns)) {
@@ -3098,6 +4823,17 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                         result = fresh;
                     }
                 }
+                g_diag_stage_slow_plateau_ms.fetch_add(
+                    (steady_now_ns() - diag_slow_start_ns) / 1000000,
+                    std::memory_order_relaxed);
+                if (result.affinity_ok && prime_pair && !same_physical &&
+                    result.latency_ns > slow_plateau_threshold()) {
+                    // The pair paid every fresh window and still sits in the
+                    // slow plateau; record it so a run is not silently
+                    // reported as if every cell found its fast state.
+                    g_shared.quality_flags.fetch_or(kQualitySlowCell,
+                                                    std::memory_order_relaxed);
+                }
                 // Exact-pin fallback: the vendor scheduler rewrites a one-CPU
                 // mask on some threads (always the sibling of a prime core).
                 // The group mask is still a valid measurement when the two
@@ -3105,13 +4841,50 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 // rather than reporting N/A - but log it, because such a cell
                 // may describe the sibling instead of the labelled thread.
                 if (thread_mode && same_physical && !result.affinity_ok) {
+                    // P8-C phase 1 (deterministic): split the two threads onto
+                    // the two siblings of the physical core.  The affinity set
+                    // stays the SMT group - a single-CPU mask on a prime core is
+                    // the shape the vendor kernel rewrites to a mid core - and
+                    // the exact logical CPU is passed as the *expected* landing,
+                    // so run_pair requires one thread per sibling before it
+                    // measures.  This is the same shape the standalone SMT-pair
+                    // measurement already completes on this kernel, and it only
+                    // runs for the pairs that normally ask for the group mask
+                    // (exact_a < 0), never for the mid-cluster siblings that
+                    // already pin exactly.
+                    if (exact_a < 0 && !result.pin_landing_mismatch) {
+                        const int smt_a = reverse ? cpus[column] : cpus[row];
+                        const int smt_b = reverse ? cpus[row] : cpus[column];
+                        for (int retry = 0;
+                             retry < 8 && !result.affinity_ok &&
+                             !result.pin_landing_mismatch && within_budget();
+                             ++retry) {
+                            RetryWasteTimer ladder_waste;
+                            std::this_thread::sleep_for(
+                                std::chrono::milliseconds(3));
+                            result = run_pair(proc_a, proc_b, group_a, group_b,
+                                              pair_iters, pair_runs, owned_mode,
+                                              smt_a, smt_b, pair_qos, true,
+                                              false, false, -1, -1, true);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
+                                         "SMTTRY p1=%{public}d p2=%{public}d req=%{public}d/%{public}d exact=%{public}d/%{public}d ok=%{public}d l1=%{public}d l2=%{public}d conflict=%{public}d tries=%{public}d wall=%{public}d",
+                                         proc_a, proc_b, group_a, group_b,
+                                         smt_a, smt_b,
+                                         result.affinity_ok ? 1 : 0,
+                                         result.landed_a, result.landed_b,
+                                         result.landing_conflict ? 1 : 0,
+                                         result.pin_attempts,
+                                         static_cast<int>(result.wall_ms));
+                        }
+                    }
                     // First keep asking for the two exact logical CPUs, only
                     // with the group mask so the vendor scheduler has more room
                     // to accept it.  A swapped landing would measure the other
                     // direction, so it is not good enough yet.
                     for (int retry = 0;
-                         retry < 30 && !result.affinity_ok && within_budget();
+                         retry < 30 && !result.affinity_ok && !result.pin_landing_mismatch && within_budget();
                          ++retry) {
+                        RetryWasteTimer ladder_waste;
                         std::this_thread::sleep_for(std::chrono::milliseconds(3));
                         // Three request shapes, ten attempts each: both workers
                         // on the SMT group, worker A locked to its exact CPU
@@ -3141,9 +4914,10 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                         // same physical core is involved, so the number still
                         // describes the labelled thread pair.
                         for (int retry = 0;
-                             retry < 20 && !result.affinity_ok &&
+                             retry < 20 && !result.affinity_ok && !result.pin_landing_mismatch &&
                              within_budget();
                              ++retry) {
+                            RetryWasteTimer ladder_waste;
                             std::this_thread::sleep_for(
                                 std::chrono::milliseconds(3));
                             result = run_pair(proc_a, proc_b, group_a, group_b,
@@ -3193,16 +4967,26 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                     // patience.  Only pairs with no prime involvement keep the
                     // short budget so a device that never opens a window still
                     // finishes in reasonable time.
-                    const long wait_budget_ms =
+                    long wait_budget_ms =
                         (prime_pair || is_prime_index(row) ||
                          is_prime_index(column))
-                            ? 30000
-                            : 8000;
+                            ? 12000
+                            : 4000;
+                    // Capped by this direction's own wait window, never by the
+                    // run-wide budget: truncating it to 0 ms is what turned the
+                    // rest of the matrix into N/A.  In frugal mode the window
+                    // shrinks to 900 ms - a shorter attempt, not a forfeit.
+                    const long long direction_left_ms = allowance.wait_left_ms();
+                    if (direction_left_ms < static_cast<long long>(wait_budget_ms)) {
+                        wait_budget_ms = static_cast<long>(direction_left_ms);
+                    }
                     int round = 0;
-                    while (!result.affinity_ok &&
+                    int consecutive_conflicts = 0;
+                    while (!result.affinity_ok && !result.pin_landing_mismatch &&
                            std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now() - wait_start)
                                    .count() < wait_budget_ms) {
+                        RetryWasteTimer ladder_waste;
                         std::this_thread::sleep_for(
                             std::chrono::milliseconds(120));
                         // Rotate the three request shapes so a window that only
@@ -3216,7 +5000,41 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                                           pair_qos, true, true,
                                           (round & 1) != 0, -1, -1, true);
                         ++round;
+                        // P8-D: every failed window round leaves a line.  The
+                        // old loop only logged success, so a direction that
+                        // ended N/A after 12 s looked as if run_pair had never
+                        // been called at all.
+                        if (!result.affinity_ok) {
+                            consecutive_conflicts = result.landing_conflict
+                                                        ? consecutive_conflicts + 1
+                                                        : 0;
+                            OH_LOG_Print(
+                                LOG_APP, LOG_INFO, kDomain, kTag,
+                                "PAIRWAITFAIL p1=%{public}d p2=%{public}d round=%{public}d wall=%{public}d tries=%{public}d l1=%{public}d l2=%{public}d conflict=%{public}d pinok=%{public}d",
+                                proc_a, proc_b, round,
+                                static_cast<int>(result.wall_ms),
+                                result.pin_attempts, result.landed_a,
+                                result.landed_b,
+                                result.landing_conflict ? 1 : 0,
+                                result.pin_ok ? 1 : 0);
+                            // A landing conflict is a placement decision, not a
+                            // closed scheduler window: waiting longer cannot
+                            // separate two threads parked on one sibling.  Stop
+                            // burning the budget and report the real reason.
+                            if (consecutive_conflicts >= 24) {
+                                OH_LOG_Print(
+                                    LOG_APP, LOG_WARN, kDomain, kTag,
+                                    "PAIRWAITSTOP p1=%{public}d p2=%{public}d round=%{public}d conflicts=%{public}d",
+                                    proc_a, proc_b, round,
+                                    consecutive_conflicts);
+                                break;
+                            }
+                        }
                     }
+                    window_wait_ms +=
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - wait_start)
+                            .count();
                     if (result.affinity_ok) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag,
                                      "PAIRWAIT p1=%{public}d p2=%{public}d rounds=%{public}d lat=%{public}.1f",
@@ -3267,6 +5085,128 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                         break;
                     }
                 }
+                // Diagnostics (cl-diag-3).  wall_ms is the whole direction
+                // (measurement included); retry_waste_ms is the part of it that
+                // was spent retrying, which is what the budget bounds.
+                result.wall_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - direction_start)
+                        .count();
+                result.iterations_used = static_cast<long long>(pair_iters);
+                result.coarse_steps = coarse_steps;
+                result.retry_waste_ms = retry_waste_ms() - direction_waste0;
+                // Task-128 tier 2 (degrade estimate).  A strict pass that kept
+                // fewer than kMinKeptRounds usable rounds gets exactly one
+                // relaxed pass: same estimator, no cluster requirement, 200
+                // windows.  It runs inside the direction budget and the 600 s
+                // wall clock backstop, so it can never turn a fast run into a
+                // slow one; if it also keeps nothing, the strict outcome (and
+                // its real reason code) is what gets reported.
+                if (result.kept < kMinKeptRounds && !result.aborted &&
+                    within_budget()) {
+                    const PairOutcome relaxed =
+                        run_pair(proc_a, proc_b, mask_a, mask_b, pair_iters,
+                                 kRelaxedRounds, owned_mode, exact_a, exact_b,
+                                 pair_qos, pair_patient, pair_group, false, -1,
+                                 -1, false, true);
+                    if (!relaxed.aborted && relaxed.kept > 0 &&
+                        !std::isnan(relaxed.latency_ns)) {
+                        g_shared.relaxed_cells.fetch_add(
+                            1, std::memory_order_relaxed);
+                        result = relaxed;
+                        result.thin = relaxed.kept < kMinKeptRounds;
+                        result.confidence = 1;
+                        if (result.pin_ok) {
+                            result.affinity_ok = true;
+                        }
+                    }
+                }
+                // P7 tier 3 (very-low): last fallback before a direction is
+                // reported N/A.  The workers may sit on any core of their own
+                // cluster (group masks, no exact CPU, no QoS) as long as the
+                // landing still matches the target physical-core key; a
+                // window that passes the landing filter is sampled and
+                // honestly labelled confidence="very-low" in the diag JSON.
+                // It is still two independent measurements: the transpose
+                // direction runs its own ladder and is never borrowed.
+                if (result.kept < kMinKeptRounds && !result.aborted &&
+                    within_budget()) {
+                    const PairOutcome very_low =
+                        run_pair(proc_a, proc_b, mask_a, mask_b, pair_iters,
+                                 kVeryLowRounds, owned_mode, -1, -1, false,
+                                 true, true, false, -1, -1, false, true);
+                    if (!very_low.aborted && very_low.kept > 0 &&
+                        !std::isnan(very_low.latency_ns)) {
+                        result = very_low;
+                        result.thin = very_low.kept < kMinKeptRounds;
+                        result.confidence = 2;
+                        g_shared.very_low_cells.fetch_add(
+                            1, std::memory_order_relaxed);
+                        if (result.pin_ok) {
+                            result.affinity_ok = true;
+                        }
+                    }
+                }
+                if (std::isnan(result.latency_ns) || !result.affinity_ok) {
+                    if (result.aborted) {
+                        result.na_reason = "aborted";
+                    } else if (result.pin_landing_mismatch) {
+                        // The readback looked right but the thread ran on
+                        // another physical core (P0-B): retrying the same mask
+                        // cannot fix that, and the old code burned 86 retries
+                        // on it.  Counted separately so a user-exported report
+                        // distinguishes it from a refused mask.
+                        g_shared.pin_landing_mismatch_cells.fetch_add(
+                            1, std::memory_order_relaxed);
+                        result.na_reason = "pin-landing-mismatch";
+                    } else if (result.landing_conflict) {
+                        // P8-C: both workers pinned, but onto one hardware
+                        // thread of the requested core.  Its own reason and
+                        // counter, never reported as a refused mask.
+                        result.na_reason = "pin-landing-conflict";
+                    } else if (!result.pin_ok) {
+                        g_shared.pin_mask_rejected_cells.fetch_add(
+                            1, std::memory_order_relaxed);
+                        result.na_reason = "pin-mask-rejected";
+                    } else if (result.thin) {
+                        result.na_reason = "thin";
+                    } else if (desired_a >= 0 && result.kept < kMinKeptRounds) {
+                        // The cell is labelled with one logical CPU and the
+                        // scheduler kept landing on its SMT sibling: that is
+                        // "pinned but too few usable rounds", so it is counted
+                        // as a thin cell and named for its real cause instead
+                        // of being reported as a pin failure (P1-3).
+                        result.thin = true;
+                        result.na_reason = "landing-filter";
+                    } else if (allowance.attempts_used >= allowance.attempts ||
+                               allowance.spent_ms() >= allowance.waste_cap_ms) {
+                        // This direction spent its *own* allowance.  The schema
+                        // value is kept, but it no longer means "the run budget
+                        // ran out before this cell was ever tried".
+                        result.na_reason = "retry-waste-budget";
+                    } else {
+                        result.na_reason = "pin-failed";
+                    }
+                }
+                // P8-D: the direction's own evidence.  pair_calls proves the
+                // wrapper really invoked run_pair (the old report showed
+                // pinAttempts=0 after 12 s of "waiting"), windowWaitMs says how
+                // much of the wall clock the window loop spent, and
+                // landingsCollided how often the two workers shared one
+                // hardware thread.
+                result.pair_calls =
+                    g_pair_calls.load(std::memory_order_relaxed) - pair_calls0;
+                result.landings_collided =
+                    g_smt_collisions.load(std::memory_order_relaxed) - collisions0;
+                // P8-E: only a direction that *stays* conflicting is
+                // counted; a later pass or the recovery sweep clears it.
+                mark_final_conflict(
+                    row, column, reverse,
+                    !(result.affinity_ok && !std::isnan(result.latency_ns)) &&
+                        result.na_reason == "pin-landing-conflict");
+                result.window_wait_ms = window_wait_ms;
+                g_diag_stage_pin_wait_ms.fetch_add(window_wait_ms,
+                                                   std::memory_order_relaxed);
                 return result;
             };
 
@@ -3280,6 +5220,25 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 aborted = true;
                 break;
             }
+            // Result-quality telemetry (P1-7): a direction that never pinned
+            // and one that pinned but kept too few rounds are different
+            // failures, so they are counted separately instead of collapsing
+            // into one N/A cell.
+            const bool landing_conflict_direction =
+                forward.na_reason == "pin-landing-conflict" ||
+                backward.na_reason == "pin-landing-conflict";
+            if ((!forward.affinity_ok || !backward.affinity_ok) &&
+                !landing_conflict_direction) {
+                if ((!forward.affinity_ok && forward.thin) ||
+                    (!backward.affinity_ok && backward.thin)) {
+                    g_shared.thin_cells.fetch_add(1, std::memory_order_relaxed);
+                    g_shared.quality_flags.fetch_or(kQualityThin,
+                                                    std::memory_order_relaxed);
+                } else {
+                    g_shared.pin_failed_cells.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
+            }
             burst.finish();
             float upper = forward.affinity_ok
                               ? forward.latency_ns
@@ -3287,22 +5246,15 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
             float lower = backward.affinity_ok
                               ? backward.latency_ns
                               : std::numeric_limits<float>::quiet_NaN();
-            if (std::isnan(upper) != std::isnan(lower)) {
-                // One direction could not be pinned at all.  The round trip it
-                // would have measured is the same physical path, so reuse the
-                // direction that did work instead of reporting a hole; the log
-                // keeps the fact that this cell is not an independent sample.
-                const float reused = std::isnan(upper) ? lower : upper;
-                OH_LOG_Print(LOG_APP, LOG_DEBUG, kDomain, kTag,
-                             "PAIRMIRROR p1=%{public}d p2=%{public}d forward=%{public}d",
-                             physical_row, physical_column,
-                             forward.affinity_ok ? 1 : 0);
-                upper = reused;
-                lower = reused;
-            }
-            const float value = (std::isnan(upper) || std::isnan(lower))
-                                    ? std::numeric_limits<float>::quiet_NaN()
-                                    : (upper + lower) / 2.0f;
+            // A direction that could not be pinned simply stays N/A: only the
+            // direction that worked writes its own cell, and the opposite cell
+            // keeps whatever that direction measured on its own.  The two
+            // triangles are independent samples, so neither is ever filled in
+            // from the other.
+            // P8-B: null only when neither direction produced a value; a
+            // single accepted direction reports its own number (never a
+            // borrowed one).
+            const float value = diag_pair_value(upper, lower);
             const float prior_upper =
                 matrix[static_cast<std::size_t>(row) * n + column];
             const float prior_lower =
@@ -3315,6 +5267,63 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 (prior_lower >= 0.0f && lower >= 0.0f && lower < prior_lower)
                     ? lower
                     : (prior_lower >= 0.0f ? prior_lower : lower);
+            // P1-6: feed the slow-prime threshold with completed cross-cluster
+            // cells.  Only a direction that produced a finite number is fed,
+            // and only once per completed direction - not per round and not
+            // per stamp - so the mutex inside record_cross_cell is taken once
+            // per cell instead of in the hot loop.
+            if (cross_cluster_pair(cpus[row], cpus[column])) {
+                if (upper >= 0.0f) {
+                    record_cross_cell(upper);
+                }
+                if (lower >= 0.0f) {
+                    record_cross_cell(lower);
+                }
+            }
+            // Diagnostics (cl-diag-3): one entry per completed pair, with both
+            // directions' evidence.  Only collected when diagEnable(true) is
+            // active, so a normal run pays one atomic load per cell.
+            if (g_diag_enabled.load(std::memory_order_relaxed)) {
+                DiagCell cell;
+                cell.row = row;
+                cell.column = column;
+                cell.cpu_a = cpus[row];
+                cell.cpu_b = cpus[column];
+                cell.same_physical = same_physical;
+                cell.prime_pair = prime_pair;
+                cell.cross_cluster = cross_cluster_pair(cpus[row], cpus[column]);
+                cell.final_ns = value;
+                if (std::isnan(value)) {
+                    cell.na_reason = forward.na_reason.empty()
+                                         ? backward.na_reason
+                                         : forward.na_reason;
+                    if (cell.na_reason.empty()) {
+                        cell.na_reason = "pin-failed";
+                    }
+                }
+                const DiagDir fwd_dir = diag_dir_from(forward, false);
+                const DiagDir bwd_dir = diag_dir_from(backward, true);
+                // P8-A: diag_store_cell() merges with the previous pass and
+                // keeps the accepted direction record; within this pass both
+                // records are simply the ones just measured.
+                cell.dirs[0] = fwd_dir;
+                cell.dirs[1] = bwd_dir;
+                cell.dirs[0].clock = forward.clock;
+                cell.dirs[1].clock = backward.clock;
+                cell.accepted_passes =
+                    (std::isnan(fwd_dir.ns) ? 0 : 1) +
+                    (std::isnan(bwd_dir.ns) ? 0 : 1);
+                cell.failed_passes =
+                    (std::isnan(fwd_dir.ns) ? 1 : 0) +
+                    (std::isnan(bwd_dir.ns) ? 1 : 0);
+                cell.pin_attempts_total =
+                    forward.pin_attempts + backward.pin_attempts;
+                cell.pin_failures_total =
+                    forward.pin_failures + backward.pin_failures;
+                cell.landings_collided =
+                    forward.landings_collided + backward.landings_collided;
+                diag_store_cell(cell);
+            }
             pass_pass += 2;
 
             g_shared.row.store(row, std::memory_order_relaxed);
@@ -3323,6 +5332,34 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
             g_shared.done.store(pass_pass, std::memory_order_release);
         }
         }
+        // P9-B: the pair loop is one span; its two waits (pin window and slow
+        // plateau) are subtracted so measureMs is the real sampling time.  The
+        // subtraction is clamped to the span, so the six stages can never sum
+        // past elapsedMs.
+        const long long diag_loop_end_ns = steady_now_ns();
+        const long long diag_loop_span_ms =
+            (diag_loop_end_ns - diag_loop_start_ns) / 1000000;
+        long long diag_pin_ms =
+            g_diag_stage_pin_wait_ms.load(std::memory_order_relaxed);
+        long long diag_slow_ms =
+            g_diag_stage_slow_plateau_ms.load(std::memory_order_relaxed);
+        if (diag_pin_ms > diag_loop_span_ms) {
+            diag_pin_ms = diag_loop_span_ms;
+        }
+        if (diag_slow_ms < 0) {
+            diag_slow_ms = 0;
+        }
+        if (diag_pin_ms + diag_slow_ms > diag_loop_span_ms) {
+            diag_slow_ms = diag_loop_span_ms - diag_pin_ms;
+        }
+        g_diag_stage_pin_wait_ms.store(diag_pin_ms, std::memory_order_relaxed);
+        g_diag_stage_slow_plateau_ms.store(diag_slow_ms,
+                                           std::memory_order_relaxed);
+        const long long diag_measure_ms = std::max(
+            0LL, diag_loop_span_ms - diag_pin_ms - diag_slow_ms);
+        g_diag_stage_measure_ms.store(diag_measure_ms,
+                                      std::memory_order_relaxed);
+        diag_timeline("phase-measure", "ms=" + std::to_string(diag_measure_ms));
     } catch (const std::exception& error) {
         {
             std::lock_guard<std::mutex> lock(g_shared.mutex);
@@ -3348,7 +5385,25 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
     // patient pin and the highest QoS before they are reported as N/A.  Each
     // triangle is recovered on its own: a direction that already produced a
     // number is never overwritten by a noisier repeat.
-    for (int row = 0; row < n && !aborted; ++row) {
+    // A recovery cell that throws is counted once and named for its cause.
+    // run_pair() throws std::runtime_error when a worker never starts, a round
+    // never finishes or the clock stalls, and this sweep runs outside the main
+    // try block, so without this containment one bad cell terminates the
+    // process (P0-1).
+    const auto note_recovery_failure = []() {
+        g_shared.recovery_failed_cells.fetch_add(1, std::memory_order_relaxed);
+        g_shared.quality_flags.fetch_or(kQualityRecovery,
+                                        std::memory_order_relaxed);
+    };
+    // Whole-sweep wall clock (P0-A).  The 10 s cap used to be taken inside
+    // recover_direction, i.e. per direction, not per sweep: 33 pairs x 2
+    // directions x ~10 s = ~660 s of pure fallback time, which is the measured
+    // 683.08 s against a 148 s healthy run.  One budget covers the whole sweep
+    // and each cell gets at most a handful of attempts, so a sweep in which
+    // every cell fails still cannot double the run.
+    const long long recovery_sweep_start_ns = steady_now_ns();
+    const long long recovery_sweep_budget_ms = 90000;
+    for (int row = 0; row < n && !aborted && !backstop_hit; ++row) {
         for (int column = row + 1; column < n; ++column) {
             const std::size_t first = static_cast<std::size_t>(row) * n + column;
             const std::size_t second = static_cast<std::size_t>(column) * n + row;
@@ -3374,98 +5429,226 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 recovery_group ? group_mask_for_cpu(cpus[row]) : masks[row];
             const int recovery_mask_column =
                 recovery_group ? group_mask_for_cpu(cpus[column]) : masks[column];
-            const auto recover_direction = [&](bool reverse) -> float {
+            const auto recover_direction = [&](bool reverse,
+                                               std::string* na_reason) -> float {
                 const int proc_a = reverse ? physical_column : physical_row;
                 const int proc_b = reverse ? physical_row : physical_column;
                 const int mask_a =
                     reverse ? recovery_mask_column : recovery_mask_row;
                 const int mask_b =
                     reverse ? recovery_mask_row : recovery_mask_column;
-                const bool recovery_same_physical =
-                    physical_row == physical_column;
-                const bool recovery_prime_pair =
-                    cpu_topology().is_prime_physical(physical_row) ||
-                    cpu_topology().is_prime_physical(physical_column);
-                // The window that allows two workers on one physical core is
-                // transient and its request shape is not known in advance, so
-                // rotate group / exact-A / exact-B the same way the main pass
-                // does.  Without the rotation the recovery sweep repeated one
-                // shape that the scheduler had already rewritten.
-                const int recovery_exact_row =
-                    cpu_topology().is_prime_physical(physical_row) ? cpus[row] : -1;
-                const int recovery_exact_column =
-                    cpu_topology().is_prime_physical(physical_column) ? cpus[column] : -1;
-                const int recovery_rounds =
-                    (recovery_same_physical && recovery_prime_pair) ? 200 : 60;
+                // Prime cores are NOT retried with a single-CPU mask
+                // (P6-C): that shape is the one the vendor kernel rewrites
+                // to a mid core, and rotating it into two of the three
+                // recovery attempts is what kept the last cell N/A even
+                // after the sweep had found the group mask.  Both directions
+                // recover with the SMT group of their physical core only.
+                // P7-E5: the old exact-CPU rotation is gone.  Prime cores
+                // must never be single-CPU pinned (P6-C), so the "exact"
+                // values were -1 and the attempt%3 rotation below turned
+                // 2 of every 3 attempts into half-unpinned runs.
+                // Hard attempt cap per cell (P0-A).  The device run retried one
+                // pair 86 times with kept=0 and burned the whole retry-waste
+                // budget; a cell that has not pinned in three attempts is
+                // reported N/A with its real reason instead of hammering the
+                // same closed window until the run ends.
+                constexpr int recovery_rounds = 3;
+                // Per-direction cap, always additionally bounded by the
+                // whole-sweep budget taken before the sweep started.
+                const auto recovery_start = std::chrono::steady_clock::now();
+                int consecutive_fails = 0;
                 for (int attempt = 0; attempt < recovery_rounds; ++attempt) {
+                    // Every recovery attempt is waste: the main pass already
+                    // measured this direction and failed to pin it.
+                    RetryWasteTimer recovery_waste;
                     if (abort_requested()) {
+                        *na_reason = "aborted";
+                        return std::numeric_limits<float>::quiet_NaN();
+                    }
+                    // No run-wide forfeit here any more.  This recovery sweep
+                    // has its own 10 s cap a few lines below and the direction
+                    // already kept whatever the main pass measured; the old
+                    // check here is what turned the rest of the matrix into
+                    // "budget skip" cells.
+                    const long long recovery_elapsed_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - recovery_start)
+                            .count();
+                    const long long sweep_elapsed_ms =
+                        (steady_now_ns() - recovery_sweep_start_ns) / 1000000;
+                    const bool recovery_backstop =
+                        wall_clock_backstop_hit(run_started_ns);
+                    if (sweep_elapsed_ms >= recovery_sweep_budget_ms ||
+                        recovery_elapsed_ms >= 10000 || recovery_backstop) {
+                        if (recovery_backstop) {
+                            *na_reason = "wall-clock-backstop";
+                        } else if (sweep_elapsed_ms >=
+                                   recovery_sweep_budget_ms) {
+                            // The sweep as a whole ran out, not this
+                            // direction: the cell stays N/A with the true
+                            // cause instead of "pin-failed" (P0-A).
+                            *na_reason = "recovery-sweep-timeout";
+                        } else {
+                            *na_reason = "recovery-timeout";
+                        }
                         return std::numeric_limits<float>::quiet_NaN();
                     }
                     // The scheduler per-pair landing windows are transient.  A
                     // pair that failed the main pass often succeeds a couple of
-                    // seconds later, so cool down halfway through the attempts
-                    // instead of declaring N/A straight away.
-                    if (attempt == 10) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-                    }
-                    if (attempt > 0) {
+                    // seconds later, so keep a gap between attempts instead of
+                    // declaring N/A straight away.  The old 200 ms cool-down at
+                    // attempt 10 is gone with the per-cell attempt cap of 3.
+                    if (consecutive_fails > 0) {
+                        // <=10 consecutive failures: keep the short fixed gap so
+                        // the sweep stays responsive.  Past that the window
+                        // rhythm is second-scale, so double the gap up to 400 ms
+                        // rather than hammering one closed window.
+                        const long gap_ms =
+                            consecutive_fails <= 10
+                                ? 40
+                                : std::min<long>(
+                                      40 * (1L << std::min(
+                                                consecutive_fails - 10, 4)),
+                                      400);
                         std::this_thread::sleep_for(
-                            std::chrono::milliseconds(attempt < 10 ? 40 : 120));
+                            std::chrono::milliseconds(gap_ms));
                     }
-                    const bool lock_a = (attempt % 3) == 1;
-                    const bool lock_b = (attempt % 3) == 2;
-                    PairOutcome pair = run_pair(
-                        proc_a, proc_b,
-                        lock_a ? (reverse ? recovery_exact_column
-                                          : recovery_exact_row) : mask_a,
-                        lock_b ? (reverse ? recovery_exact_row
-                                          : recovery_exact_column) : mask_b,
-                        recovery_iters,
-                        recovery_runs, owned_mode, -1, -1, thread_mode, true,
-                        recovery_group, (attempt & 1) != 0);
+                    // P7-E5: every attempt pins both workers to the SMT
+                    // group of its physical core; attempt&1 still alternates
+                    // the start order inside run_pair.
+                    PairOutcome pair;
+                    try {
+                        pair = run_pair(
+                            proc_a, proc_b, mask_a, mask_b,
+                            recovery_iters, recovery_runs, owned_mode, -1, -1,
+                            thread_mode, true, recovery_group,
+                            (attempt & 1) != 0);
+                    } catch (const std::exception& error) {
+                        // One bad cell costs that cell, not the process: this
+                        // sweep is outside run_matrix's try block and an
+                        // exception escaping a std::thread entry point calls
+                        // std::terminate() (P0-1).  The real cause is recorded
+                        // instead of the old hard-coded "pin-failed".
+                        *na_reason = "recovery-exception";
+                        note_recovery_failure();
+                        OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
+                                     "RECOVERYFAIL p1=%{public}d p2=%{public}d rev=%{public}d attempt=%{public}d what=%{public}s",
+                                     proc_a, proc_b, reverse, attempt,
+                                     error.what());
+                        return std::numeric_limits<float>::quiet_NaN();
+                    } catch (...) {
+                        *na_reason = "recovery-exception";
+                        note_recovery_failure();
+                        OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
+                                     "RECOVERYFAIL p1=%{public}d p2=%{public}d rev=%{public}d attempt=%{public}d what=unknown",
+                                     proc_a, proc_b, reverse, attempt);
+                        return std::numeric_limits<float>::quiet_NaN();
+                    }
                     if (pair.affinity_ok && !std::isnan(pair.latency_ns)) {
                         return pair.latency_ns;
                     }
+                    ++consecutive_fails;
                 }
+                // Attempts exhausted: name the real cause.  When the run has
+                // already burned its retry-waste budget that is the honest
+                // reason (the device report showed the sweep giving up while
+                // retryWasteMs=661192 exceeded the 90000 ms limit), not a pin
+                // failure.
+                *na_reason = retry_waste_exceeded() ? "retry-waste-budget"
+                                                   : "pin-failed";
                 return std::numeric_limits<float>::quiet_NaN();
             };
             if (std::isnan(matrix[first])) {
-                matrix[first] = recover_direction(false);
+                std::string recovery_reason;
+                float recovered_first = std::numeric_limits<float>::quiet_NaN();
+                try {
+                    recovered_first = recover_direction(false, &recovery_reason);
+                } catch (const std::exception& error) {
+                    // Belt and braces around the whole cell: each attempt is
+                    // already caught above, this covers anything thrown between
+                    // them (allocation, string growth) so no exception can leave
+                    // a std::thread body (P0-1).
+                    recovery_reason = "recovery-exception";
+                    note_recovery_failure();
+                    OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
+                                 "RECOVERYFAIL row=%{public}d col=%{public}d rev=%{public}d what=%{public}s",
+                                 row, column, 0, error.what());
+                } catch (...) {
+                    recovery_reason = "recovery-exception";
+                    note_recovery_failure();
+                    OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
+                                 "RECOVERYFAIL row=%{public}d col=%{public}d rev=%{public}d what=unknown",
+                                 row, column, 0);
+                }
+                matrix[first] = recovered_first;
+                if (recovered_first >= 0.0f) {
+                    mark_final_conflict(row, column, false, false);
+                }
+                if (recovered_first >= 0.0f &&
+                    cross_cluster_pair(cpus[row], cpus[column])) {
+                    record_cross_cell(recovered_first);
+                }
+                diag_update_final(row, column, false, recovered_first,
+                                  recovery_reason.empty()
+                                      ? "pin-failed"
+                                      : recovery_reason.c_str());
             }
             if (std::isnan(matrix[second])) {
-                matrix[second] = recover_direction(true);
+                std::string recovery_reason;
+                float recovered_second = std::numeric_limits<float>::quiet_NaN();
+                try {
+                    recovered_second = recover_direction(true, &recovery_reason);
+                } catch (const std::exception& error) {
+                    recovery_reason = "recovery-exception";
+                    note_recovery_failure();
+                    OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
+                                 "RECOVERYFAIL row=%{public}d col=%{public}d rev=%{public}d what=%{public}s",
+                                 row, column, 1, error.what());
+                } catch (...) {
+                    recovery_reason = "recovery-exception";
+                    note_recovery_failure();
+                    OH_LOG_Print(LOG_APP, LOG_WARN, kDomain, kTag,
+                                 "RECOVERYFAIL row=%{public}d col=%{public}d rev=%{public}d what=unknown",
+                                 row, column, 1);
+                }
+                matrix[second] = recovered_second;
+                if (recovered_second >= 0.0f) {
+                    mark_final_conflict(row, column, true, false);
+                }
+                if (recovered_second >= 0.0f &&
+                    cross_cluster_pair(cpus[row], cpus[column])) {
+                    record_cross_cell(recovered_second);
+                }
+                diag_update_final(row, column, true, recovered_second,
+                                  recovery_reason.empty()
+                                      ? "pin-failed"
+                                      : recovery_reason.c_str());
             }
             if (abort_requested()) {
                 aborted = true;
             }
         }
     }
+    // P9-B: the recovery sweep is its own segment; the thread-pair pass below
+    // is not a recovery retry and lands in otherMs.
+    {
+        const long long diag_recovery_ms =
+            (steady_now_ns() - recovery_sweep_start_ns) / 1000000;
+        g_diag_stage_recovery_ms.store(diag_recovery_ms,
+                                       std::memory_order_relaxed);
+        diag_timeline("phase-recovery", "ms=" + std::to_string(diag_recovery_ms));
+    }
     if (aborted) {
         g_shared.state.store(kAborted, std::memory_order_release);
         return;
     }
 
-    // Both triangles are independent samples, so nothing is averaged here: the
-    // two numbers are allowed to differ by the few percent that a real
-    // direction asymmetry plus sampling noise produces.  Only a direction that
-    // could not be pinned at all borrows its transpose, so the matrix has no
-    // hole; a measured direction always keeps its own value.
-    for (int row = 0; row < n; ++row) {
-        for (int column = row + 1; column < n; ++column) {
-            const std::size_t first = static_cast<std::size_t>(row) * n + column;
-            const std::size_t second = static_cast<std::size_t>(column) * n + row;
-            const bool first_missing = std::isnan(matrix[first]);
-            const bool second_missing = std::isnan(matrix[second]);
-            if (first_missing && second_missing) {
-                continue;
-            }
-            if (first_missing) {
-                matrix[first] = matrix[second];
-            } else if (second_missing) {
-                matrix[second] = matrix[first];
-            }
-        }
-    }
+    // Both triangles are independent samples, so nothing is averaged or copied
+    // between them: the two numbers are allowed to differ by the few percent
+    // that a real direction asymmetry plus sampling noise produces.  A direction
+    // that could not be pinned stays N/A and leaves the cell open - the
+    // transpose is never borrowed to fill the hole, because a borrowed number
+    // looks exactly like a measurement while carrying none of its evidence.
 
     // In core mode the physical-core matrix cannot show the two SMT threads of
     // one core; measure them separately so the app still reports
@@ -3497,7 +5680,253 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
         matrix[static_cast<std::size_t>(i) * n + i] = 0.0f;
     }
 
+    // P9-C: bring the diag cells in line with the finished matrix first, then
+    // derive every quality number from those cells.  The old code counted
+    // matrix triangles while the report exported cells, which is how
+    // singleSideNa=0 contradicted three single-sided directions.
+    diag_sync_from_matrix(matrix, n);
+    // Result-quality telemetry (P0-4/P1-7).  Counted once over the finished
+    // cells - after the recovery sweep, so a cell recovered at the last
+    // moment is not reported as missing - then turned into the one-sentence
+    // verdict that benchQuality() exports.  The UI wiring is a separate task;
+    // this closes the native/NAPI side only, and the CSV format is untouched.
+    int na_cells = 0;
+    int single_side_na = 0;
+    int both_side_na = 0;
+    int na_dirs = 0;
+    int diag_na_source_code = 2;
+    if (diag_quality_counts(n * (n - 1) / 2, &na_cells, &single_side_na,
+                            &both_side_na, &na_dirs)) {
+        diag_na_source_code = 1;
+    } else {
+        // Diagnostics off (or a truncated run): count the matrix triangles,
+        // which is what this report did before P9-C.
+        na_cells = 0;
+        single_side_na = 0;
+        both_side_na = 0;
+        na_dirs = 0;
+        for (int row = 0; row < n; ++row) {
+            for (int column = row + 1; column < n; ++column) {
+                const bool upper_missing = !(matrix[static_cast<std::size_t>(row) * n + column] >= 0.0f);
+                const bool lower_missing = !(matrix[static_cast<std::size_t>(column) * n + row] >= 0.0f);
+                if (upper_missing) {
+                    ++na_cells;
+                    ++na_dirs;
+                }
+                if (lower_missing) {
+                    ++na_cells;
+                    ++na_dirs;
+                }
+                if (upper_missing && lower_missing) {
+                    ++both_side_na;
+                } else if (upper_missing || lower_missing) {
+                    ++single_side_na;
+                }
+            }
+        }
+    }
+    if (backstop_hit) {
+        // The cells the 600 s backstop never reached keep the -1.0f "not
+        // measured" sentinel, i.e. they are reported as N/A; count them under
+        // the wall-clock budget instead of calling them pin failures (P1-5).
+        int skipped = 0;
+        for (int row = 0; row < n; ++row) {
+            for (int column = 0; column < n; ++column) {
+                if (!(matrix[static_cast<std::size_t>(row) * n + column] >=
+                      0.0f)) {
+                    ++skipped;
+                }
+            }
+        }
+        g_shared.budget_skips.store(skipped, std::memory_order_relaxed);
+        g_shared.done.store(pass_total, std::memory_order_release);
+    }
+    int quality_flags = g_shared.quality_flags.load(std::memory_order_relaxed);
+    const int thin_cells = g_shared.thin_cells.load(std::memory_order_relaxed);
+    const int pin_failed_cells =
+        g_shared.pin_failed_cells.load(std::memory_order_relaxed);
+    const int budget_skips = g_shared.budget_skips.load(std::memory_order_relaxed);
+    const int clock_dips = g_shared.clock_dips.load(std::memory_order_relaxed);
+    const int discarded_rounds =
+        g_shared.discarded_rounds.load(std::memory_order_relaxed);
+    const int violations = g_shared.violations.load(std::memory_order_relaxed);
+    const int kept_rounds = g_shared.kept_rounds.load(std::memory_order_relaxed);
+    // A missing direction is exactly what kQualitySingleSided names; the N/A
+    // ratio bit only fires when the run lost more than a tenth of the matrix.
+    // The ratio denominator stays the direction count (na_dirs), so the
+    // threshold means what it meant before the cell-derived recount.
+    if (single_side_na > 0) {
+        quality_flags |= kQualitySingleSided;
+    }
+    const int off_diagonal = n * (n > 1 ? n - 1 : 0);
+    if (off_diagonal > 0 && na_dirs * 10 >= off_diagonal) {
+        quality_flags |= kQualityNaRatio;
+    }
+    if (thin_cells > 0) {
+        quality_flags |= kQualityThin;
+    }
+    if (clock_dips > 0) {
+        quality_flags |= kQualityClockDip;
+    }
+    if (violations > 0) {
+        quality_flags |= kQualityViolation;
+    }
+    if (discarded_rounds > 0 &&
+        discarded_rounds * 8 >= kept_rounds + discarded_rounds) {
+        quality_flags |= kQualityDiscard;
+    }
+    g_shared.na_cells.store(na_cells, std::memory_order_relaxed);
+    g_shared.single_side_na.store(single_side_na, std::memory_order_relaxed);
+    g_shared.both_side_na.store(both_side_na, std::memory_order_relaxed);
+    g_shared.quality_flags.store(quality_flags, std::memory_order_relaxed);
+    const long long clock_sum = g_shared.clock_mhz_sum.load(std::memory_order_relaxed);
+    const int clock_count = g_shared.clock_mhz_count.load(std::memory_order_relaxed);
+    if (clock_count > 0) {
+        g_shared.clock_kept_mean_mhz.store(
+            static_cast<float>(clock_sum) / static_cast<float>(clock_count),
+            std::memory_order_relaxed);
+    }
+    // P7-E7: clock_peak_mhz is never written (reset-only); use the max
+    // over the per-core monitor peaks instead.
+    float peak_mhz = 0.0f;
+    for (int peak_i = 0; peak_i < SharedState::kClockMaxCpu; ++peak_i) {
+        peak_mhz = std::max(peak_mhz,
+            static_cast<float>(
+                g_shared.clock_core_peak_mhz[peak_i].load(
+                    std::memory_order_relaxed)));
+    }
+    const float kept_mean_mhz =
+        g_shared.clock_kept_mean_mhz.load(std::memory_order_relaxed);
+    const auto quality_note_for = [](int na, int na_dirs, int single, int both,
+                                     int thin, int pin_failed, int soft, int skips,
+                                     int dips,
+                                     int discarded, int viol, int flags,
+                                     int recovery_failed, float peak,
+                                     float mean) {
+        if (flags == 0) {
+            std::string clean =
+                "本轮测量完整：无 N/A 格、无丢弃轮次、时钟未离峰、绑核未失败。";
+            if (soft > 0) {
+                clean += "绑核软接受 " + std::to_string(soft) +
+                         " 次（按内核掩码回读判定）。";
+            }
+            return clean;
+        }
+        std::string note = "本轮质量告警：";
+        bool first = true;
+        const auto add = [&note, &first](const std::string& part) {
+            if (!first) {
+                note += "，";
+            }
+            note += part;
+            first = false;
+        };
+        if (na > 0) {
+            // P9-C: both units are printed, so a reader can audit the cell
+            // count against the direction count (single + both * 2) without
+            // opening the source or re-deriving anything.
+            add("N/A 格 " + std::to_string(na) + " 个（方向 " +
+                std::to_string(na_dirs) + " 个：单边 " + std::to_string(single) +
+                "、双边 " + std::to_string(both) + "）");
+        }
+        if (thin > 0) {
+            add("可用轮次不足的格 " + std::to_string(thin) + " 个");
+        }
+        if (pin_failed > 0) {
+            add("绑核失败的格 " + std::to_string(pin_failed) + " 个");
+        }
+        if (recovery_failed > 0) {
+            add("恢复扫描因异常跳过的格 " + std::to_string(recovery_failed) +
+                " 个（原因码 recovery-exception）");
+        }
+        // Task-128 tier 2: cells that only produced a value after the relaxed
+        // sampling pass.  Named explicitly so a report never presents a
+        // degraded cell as a strict one.
+        const int relaxed_cells =
+            g_shared.relaxed_cells.load(std::memory_order_relaxed);
+        if (relaxed_cells > 0) {
+            add("放宽级采样（confidence=low）的格 " +
+                std::to_string(relaxed_cells) + " 个");
+        }
+        // P7-E8: tier-3 very-low directions are always named so a report
+        // never presents a cluster-internal fallback as a strict result.
+        const int very_low_cells =
+            g_shared.very_low_cells.load(std::memory_order_relaxed);
+        if (very_low_cells > 0) {
+            add("极低约束采样（confidence=very-low，簇内任意核）的方向 " +
+                std::to_string(very_low_cells) + " 个");
+        }
+        // Two distinct pin causes (P0-B2): a report that only says "pin failed"
+        // cannot tell a rewritten/refused mask from a thread the kernel parked
+        // on the wrong physical core.
+        const int landing_mismatch =
+            g_shared.pin_landing_mismatch_cells.load(std::memory_order_relaxed);
+        if (landing_mismatch > 0) {
+            add("回读掩码通过但实际落点越组的格 " +
+                std::to_string(landing_mismatch) +
+                " 个（原因码 pin-landing-mismatch）");
+        }
+        const int mask_rejected =
+            g_shared.pin_mask_rejected_cells.load(std::memory_order_relaxed);
+        if (mask_rejected > 0) {
+            add("回读掩码本身不在目标核的格 " + std::to_string(mask_rejected) +
+                " 个（原因码 pin-mask-rejected）");
+        }
+        // P8-C: a same-core SMT pair that pinned both workers onto one
+        // hardware thread is its own failure mode; the note names it so it can
+        // never be read as a refused mask.
+        const int landing_conflict = final_conflict_cells();
+        if (landing_conflict > 0) {
+            add("最终仍落在同一超线程兄弟的格 " +
+                std::to_string(landing_conflict) +
+                " 个（原因码 pin-landing-conflict）");
+        }
+        if (soft > 0) {
+            add("绑核软接受 " + std::to_string(soft) +
+                " 次（采样漂移但内核掩码仍限制在本物理核）");
+        }
+        if (skips > 0) {
+            add("预算跳过 " + std::to_string(skips) + " 格");
+        }
+        if (dips > 0) {
+            add("时钟离峰丢弃 " + std::to_string(dips) + " 轮");
+        }
+        if (discarded > 0) {
+            add("共丢弃 " + std::to_string(discarded) + " 轮");
+        }
+        if (viol > 0) {
+            add("放置监视违规 " + std::to_string(viol) + " 次");
+        }
+        if ((flags & kQualitySlowCell) != 0) {
+            add("存在始终处于慢平台的 prime 格子");
+        }
+        if ((flags & kQualityBudget) != 0) {
+            add("整轮墙钟兜底 600 s 已触发，未测格记为 N/A");
+        }
+        // P9-D: a peak of 0 means "not sampled", not "0 MHz"; only print
+        // the sentence when both numbers exist.
+        if (mean > 0.0f && peak > 0.0f) {
+            char clock_text[80] = {};
+            std::snprintf(clock_text, sizeof(clock_text),
+                          "时钟峰值 %.0f MHz、实测均值 %.0f MHz",
+                          static_cast<double>(peak),
+                          static_cast<double>(mean));
+            add(clock_text);
+        }
+        note += "。";
+        return note;
+    };
+    const std::string quality_note = quality_note_for(
+        na_cells, na_dirs, single_side_na, both_side_na, thin_cells, pin_failed_cells,
+        g_pin_soft_accepts.load(std::memory_order_relaxed), budget_skips,
+        clock_dips, discarded_rounds, violations, quality_flags,
+        g_shared.recovery_failed_cells.load(std::memory_order_relaxed),
+        peak_mhz, kept_mean_mhz);
     std::string csv = build_csv(matrix, cpus, thread_pairs, thread_mode);
+    // Publish one consistent record: diag_sync_from_matrix() already ran
+    // above, before the quality counters were derived, so the exported cells
+    // and the matrix cannot disagree and the note is computed from that same
+    // source.
     {
         std::lock_guard<std::mutex> lock(g_shared.mutex);
         g_shared.matrix = std::move(matrix);
@@ -3505,8 +5934,57 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
         g_shared.n = n;
         g_shared.csv = std::move(csv);
         g_shared.thread_pairs = std::move(thread_text);
+        g_shared.quality_note = quality_note;
         g_shared.error.clear();
     }
+    // Diagnostics (cl-diag-3): close the run window and keep the SMT pairs so
+    // diagReport() can describe a finished run without re-reading the CSV.
+    {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        g_diag_ended_ms = steady_now_ns() / 1000000;
+        g_diag_aborted = false;
+        g_diag_thread_pairs = thread_pairs;
+        g_diag_na_source = diag_na_source_code;
+    }
+    // P9-B: close the stage ledger.  otherMs is defined as the remainder, so
+    // setup + pinWait + measure + recovery + slowPlateau + cooldown + other
+    // equals elapsedMs by construction (the clamp only guards clock skew).
+    const long long diag_elapsed_ms =
+        g_diag_ended_ms > g_diag_started_ms
+            ? g_diag_ended_ms - g_diag_started_ms
+            : 0;
+    const long long diag_staged_ms =
+        g_diag_stage_setup_ms.load(std::memory_order_relaxed) +
+        g_diag_stage_pin_wait_ms.load(std::memory_order_relaxed) +
+        g_diag_stage_measure_ms.load(std::memory_order_relaxed) +
+        g_diag_stage_recovery_ms.load(std::memory_order_relaxed) +
+        g_diag_stage_slow_plateau_ms.load(std::memory_order_relaxed) +
+        g_diag_stage_cooldown_ms.load(std::memory_order_relaxed);
+    const long long diag_other_ms = std::max(0LL, diag_elapsed_ms - diag_staged_ms);
+    g_diag_stage_other_ms.store(diag_other_ms, std::memory_order_relaxed);
+    // P9-D: snapshot the process clock peak while the per-core monitors are
+    // still populated; they are cleared at the next run entry.
+    {
+        long long diag_peak_mhz = 0;
+        for (int cpu = 0; cpu < SharedState::kClockMaxCpu; ++cpu) {
+            const long long core_peak = static_cast<long long>(
+                g_shared.clock_core_peak_mhz[cpu].load(
+                    std::memory_order_relaxed));
+            diag_peak_mhz = std::max(diag_peak_mhz, core_peak);
+        }
+        g_diag_clock_peak_mhz.store(diag_peak_mhz, std::memory_order_relaxed);
+    }
+    diag_timeline("phase-pin-wait",
+                  "ms=" + std::to_string(g_diag_stage_pin_wait_ms.load(
+                             std::memory_order_relaxed)));
+    diag_timeline("phase-slow-plateau",
+                  "ms=" + std::to_string(g_diag_stage_slow_plateau_ms.load(
+                             std::memory_order_relaxed)));
+    diag_timeline("phase-cooldown",
+                  "ms=" + std::to_string(g_diag_stage_cooldown_ms.load(
+                             std::memory_order_relaxed)));
+    diag_timeline("phase-other", "ms=" + std::to_string(diag_other_ms));
+    diag_timeline("run-end", "na=" + std::to_string(na_cells));
     g_shared.state.store(kFinished, std::memory_order_release);
 }
 
@@ -3572,7 +6050,16 @@ std::string architecture_name() {
 }
 
 napi_value GetVersion(napi_env env, napi_callback_info) {
-    return make_string(env, "1.0");
+    // P9-A: the real bundle version once ArkTS has reported it; "1.0" only as
+    // the legacy fallback for callers that never call benchDiagSetAppInfo().
+    std::string version = "1.0";
+    {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        if (g_diag_app_version_set) {
+            version = g_diag_app_version;
+        }
+    }
+    return make_string(env, version);
 }
 
 // sysconf() in the OHOS sysroot has no _SC_LEVEL1_DCACHE_LINESIZE, so the
@@ -3843,6 +6330,7 @@ napi_value Start(napi_env env, napi_callback_info info) {
         g_shared.csv.clear();
         g_shared.thread_pairs.clear();
         g_shared.error.clear();
+        g_shared.quality_note.clear();
         g_shared.n = 0;
     }
     g_shared.state.store(kRunning, std::memory_order_release);
@@ -3975,6 +6463,1195 @@ napi_value Abort(napi_env env, napi_callback_info) {
     return undefined_value(env);
 }
 
+// True when text[index] starts a well-formed UTF-8 sequence; length receives
+// the number of bytes it spans (1-4).
+bool utf8_sequence_at(const std::string& text, std::size_t index,
+                      std::size_t* length) {
+    const unsigned char lead = static_cast<unsigned char>(text[index]);
+    std::size_t need = 0;
+    unsigned int codepoint = 0;
+    if (lead >= 0xC2 && lead <= 0xDF) {
+        need = 1;
+        codepoint = lead & 0x1F;
+    } else if (lead >= 0xE0 && lead <= 0xEF) {
+        need = 2;
+        codepoint = lead & 0x0F;
+    } else if (lead >= 0xF0 && lead <= 0xF4) {
+        need = 3;
+        codepoint = lead & 0x07;
+    } else {
+        return false;
+    }
+    if (index + need >= text.size()) {
+        return false;
+    }
+    for (std::size_t step = 1; step <= need; ++step) {
+        const unsigned char byte =
+            static_cast<unsigned char>(text[index + step]);
+        if ((byte & 0xC0) != 0x80) {
+            return false;
+        }
+        codepoint = (codepoint << 6) | (byte & 0x3F);
+    }
+    // Reject overlong encodings, UTF-16 surrogates and out-of-range values:
+    // those are invalid UTF-8 even though the continuation bytes are well
+    // formed.
+    if ((need == 2 && codepoint < 0x800) ||
+        (need == 3 && codepoint < 0x10000) ||
+        (codepoint >= 0xD800 && codepoint <= 0xDFFF) ||
+        codepoint > 0x10FFFF) {
+        return false;
+    }
+    *length = need + 1;
+    return true;
+}
+
+// JSON escaping for the one free-text field below.  The note is built from
+// fixed Chinese phrases plus numbers, but the escape keeps the payload valid
+// JSON even if a future note gains a quote or a control character.
+// A byte >= 0x80 used to be copied as-is, which turns the whole quality string
+// into invalid JSON the moment it carries a stray non-UTF-8 byte (JSON.parse
+// then rejects it, P2-6).  Valid UTF-8 sequences are passed through unchanged;
+// anything else becomes U+FFFD.
+std::string json_escape(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        const char raw = text[index];
+        switch (raw) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default: {
+                const unsigned char byte = static_cast<unsigned char>(raw);
+                if (byte < 0x20) {
+                    char escape[8] = {};
+                    std::snprintf(escape, sizeof(escape), "\\u%04x",
+                                  static_cast<unsigned>(byte));
+                    out += escape;
+                } else if (byte < 0x80) {
+                    out.push_back(raw);
+                } else {
+                    std::size_t length = 0;
+                    if (utf8_sequence_at(text, index, &length)) {
+                        out.append(text, index, length);
+                        index += length - 1;
+                    } else {
+                        out += "\\uFFFD";
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+// Run result-quality telemetry (P1-7), as a JSON string so ArkTS can read it
+// without a new native struct.  UI wiring is a separate task; the fields are
+// exactly the counters the native side now maintains.
+napi_value BenchQuality(napi_env env, napi_callback_info) {
+    const int na_cells = g_shared.na_cells.load(std::memory_order_relaxed);
+    const int single_side_na =
+        g_shared.single_side_na.load(std::memory_order_relaxed);
+    const int both_side_na =
+        g_shared.both_side_na.load(std::memory_order_relaxed);
+    const int thin_cells = g_shared.thin_cells.load(std::memory_order_relaxed);
+    const int pin_failed_cells =
+        g_shared.pin_failed_cells.load(std::memory_order_relaxed);
+    const int budget_skips =
+        g_shared.budget_skips.load(std::memory_order_relaxed);
+    const int clock_dips = g_shared.clock_dips.load(std::memory_order_relaxed);
+    const int discarded_rounds =
+        g_shared.discarded_rounds.load(std::memory_order_relaxed);
+    const int violations = g_shared.violations.load(std::memory_order_relaxed);
+    const int quality_flags =
+        g_shared.quality_flags.load(std::memory_order_relaxed);
+    // P7-E7: same fix as the note builder above — max over per-core peaks.
+    float peak_mhz = 0.0f;
+    for (int peak_i = 0; peak_i < SharedState::kClockMaxCpu; ++peak_i) {
+        peak_mhz = std::max(peak_mhz,
+            static_cast<float>(
+                g_shared.clock_core_peak_mhz[peak_i].load(
+                    std::memory_order_relaxed)));
+    }
+    const float kept_mean_mhz =
+        g_shared.clock_kept_mean_mhz.load(std::memory_order_relaxed);
+    std::string note;
+    {
+        std::lock_guard<std::mutex> lock(g_shared.mutex);
+        note = g_shared.quality_note;
+    }
+    char numbers[384] = {};
+    std::snprintf(numbers, sizeof(numbers),
+                  "{\"na_cells\":%d,\"single_side_na\":%d,\"both_side_na\":%d,"
+                  "\"thin_cells\":%d,\"pin_failed_cells\":%d,\"budget_skips\":%d,"
+                  "\"clock_dips\":%d,\"discarded_rounds\":%d,\"violations\":%d,"
+                  "\"quality_flags\":%d,\"clock_peak_mhz\":%.2f,"
+                  "\"clock_kept_mean_mhz\":%.2f,\"quality_note\":\"",
+                  na_cells, single_side_na, both_side_na, thin_cells,
+                  pin_failed_cells, budget_skips, clock_dips, discarded_rounds,
+                  violations, quality_flags, static_cast<double>(peak_mhz),
+                  static_cast<double>(kept_mean_mhz));
+    std::string json = numbers;
+    json += json_escape(note);
+    json += "\"}";
+    return make_string(env, json);
+}
+
+// ---------------------------------------------------------------------------
+// diagReport() / diagEnable() - schema cl-diag-3
+// ---------------------------------------------------------------------------
+// Everything below reads sysfs / proc and the device-info NDK, and every read
+// is written so a missing file (or a device without the NDK library) degrades
+// to JSON null instead of failing the call: the report is the artefact a bug
+// report attaches, so it must always come out as valid JSON.
+std::string diag_read_text(const char* path) {
+    std::string text;
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return text;
+    }
+    char buffer[512];
+    for (;;) {
+        const ssize_t got = read(fd, buffer, sizeof(buffer));
+        if (got <= 0) {
+            break;
+        }
+        text.append(buffer, static_cast<std::size_t>(got));
+        // /proc/self/status carries Cpus_allowed_list near its end, so the cap
+        // has to be well above a typical sysfs one-liner.
+        if (text.size() >= 16384) {
+            break;
+        }
+    }
+    close(fd);
+    while (!text.empty()) {
+        const char last = text.back();
+        if (last == '\n' || last == '\r' || last == ' ' || last == '\t') {
+            text.pop_back();
+        } else {
+            break;
+        }
+    }
+    return text;
+}
+
+bool diag_read_int(const char* path, long long* out) {
+    const std::string text = diag_read_text(path);
+    if (text.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    const long long value = std::strtoll(text.c_str(), &end, 10);
+    if (end == text.c_str()) {
+        return false;
+    }
+    *out = value;
+    return true;
+}
+
+// HarmonyOS exposes device identity through libdeviceinfo_ndk.z.so.  It is
+// resolved with dlsym rather than linked, so a build or a device without it
+// simply reports null for those fields.
+//
+// The prototypes in deviceinfo.h are NOT uniform and that is what crashed the
+// report on the device: the identity strings return "const char *", but the
+// API-version family returns int (OH_GetSdkApiVersion, OH_GetFirstApiVersion,
+// OH_GetDistributionOSApiVersion, OH_GetSdkMinorApiVersion,
+// OH_GetSdkPatchApiVersion).  Calling one of those through the char* typedef
+// handed back the small integer 26 as a pointer; std::string then called
+// strlen() on address 0x1a and the process died with SIGSEGV(SEGV_MAPERR).
+// The accessors below are split by declared return type, and every string
+// pointer is validated before it is dereferenced, so a mis-declared symbol
+// degrades to "unavailable" instead of killing the process.
+constexpr std::uintptr_t kDiagMinUserAddress = 0x10000;
+constexpr std::size_t kDiagMaxStringBytes = 512;
+
+void* diag_deviceinfo_handle() {
+    static void* handle = dlopen("libdeviceinfo_ndk.z.so", RTLD_NOW);
+    return handle;
+}
+
+// const char* OH_GetXxx(void) - every identity symbol has this shape.
+const char* diag_deviceinfo_text(const char* symbol) {
+    void* handle = diag_deviceinfo_handle();
+    if (handle == nullptr) {
+        return nullptr;
+    }
+    using DiagTextGetter = const char* (*)();
+    const auto getter = reinterpret_cast<DiagTextGetter>(dlsym(handle, symbol));
+    if (getter == nullptr) {
+        return nullptr;
+    }
+    const char* value = getter();
+    if (value == nullptr) {
+        return nullptr;
+    }
+    // An int-returning getter reached through this typedef yields a few dozen
+    // as an "address".  Nothing below the minimum user address is a mapped
+    // string, so refuse it instead of dereferencing it.
+    if (reinterpret_cast<std::uintptr_t>(value) < kDiagMinUserAddress) {
+        return nullptr;
+    }
+    return value;
+}
+
+// int OH_GetXxx(void) - the API-version family.  Returns false when the symbol
+// is missing or the platform predates it.
+bool diag_deviceinfo_int(const char* symbol, long long* out) {
+    void* handle = diag_deviceinfo_handle();
+    if (handle == nullptr) {
+        return false;
+    }
+    using DiagIntGetter = int (*)();
+    const auto getter = reinterpret_cast<DiagIntGetter>(dlsym(handle, symbol));
+    if (getter == nullptr) {
+        return false;
+    }
+    *out = static_cast<long long>(getter());
+    return true;
+}
+
+// Bounded, validated string fetch: strnlen() instead of strlen() so a getter
+// that points into a buffer without a terminator cannot run off the end of the
+// mapping, and non-printable bytes are replaced so the escaped JSON stays valid.
+std::string diag_deviceinfo(const char* symbol) {
+    const char* value = diag_deviceinfo_text(symbol);
+    if (value == nullptr) {
+        return std::string();
+    }
+    const std::size_t length = ::strnlen(value, kDiagMaxStringBytes);
+    std::string text;
+    text.reserve(length);
+    for (std::size_t index = 0; index < length; ++index) {
+        const unsigned char byte = static_cast<unsigned char>(value[index]);
+        if (byte < 0x20 || byte == 0x7f) {
+            text.push_back(' ');
+        } else {
+            text.push_back(static_cast<char>(byte));
+        }
+    }
+    return text;
+}
+
+// "apiLevel" is a JSON string in the report, so the int is formatted here
+// instead of being fetched through the char* path.
+std::string diag_api_level() {
+    long long value = 0;
+    if (!diag_deviceinfo_int("OH_GetSdkApiVersion", &value) || value < 0) {
+        return std::string();
+    }
+    return std::to_string(value);
+}
+
+// "0-3,5" style CPU lists, as used by isolated / possible / present / online.
+bool diag_list_has_cpu(const std::string& list, int cpu) {
+    std::size_t start = 0;
+    while (start < list.size()) {
+        std::size_t end = list.find(',', start);
+        if (end == std::string::npos) {
+            end = list.size();
+        }
+        const std::string token = list.substr(start, end - start);
+        const std::size_t dash = token.find('-');
+        if (dash == std::string::npos) {
+            if (std::atoi(token.c_str()) == cpu) {
+                return true;
+            }
+        } else {
+            const int first = std::atoi(token.substr(0, dash).c_str());
+            const int last = std::atoi(token.substr(dash + 1).c_str());
+            if (cpu >= first && cpu <= last) {
+                return true;
+            }
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+std::string diag_json_string_or_null(const std::string& value) {
+    if (value.empty()) {
+        return "null";
+    }
+    return "\"" + json_escape(value) + "\"";
+}
+
+std::string diag_json_float(float value) {
+    if (!std::isfinite(value)) {
+        return "null";
+    }
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.4f", static_cast<double>(value));
+    return std::string(buffer);
+}
+
+std::string diag_json_number(double value) {
+    if (!std::isfinite(value)) {
+        return "null";
+    }
+    char buffer[40] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.6g", value);
+    return std::string(buffer);
+}
+
+std::string diag_json_int_or_null(bool present, long long value) {
+    return present ? std::to_string(value) : std::string("null");
+}
+
+std::string diag_cpu_freq_path(int cpu, const char* leaf) {
+    char path[128] = {};
+    std::snprintf(path, sizeof(path),
+                  "/sys/devices/system/cpu/cpu%d/cpufreq/%s", cpu, leaf);
+    return std::string(path);
+}
+
+std::string diag_cpu_topology_path(int cpu, const char* leaf) {
+    char path[160] = {};
+    std::snprintf(path, sizeof(path),
+                  "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, leaf);
+    return std::string(path);
+}
+
+// One core entry.  Fields a kernel does not expose stay null; the report is
+// still valid JSON and still tells the reader which CPU it describes.
+std::string diag_core_json(int cpu, const std::string& isolated) {
+    const std::string online_text = diag_read_text(
+        ("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/online").c_str());
+    const bool online = online_text.empty() || online_text != "0";
+    long long core_id = -1;
+    const bool has_core_id = diag_read_int(
+        diag_cpu_topology_path(cpu, "core_id").c_str(), &core_id);
+    long long package_id = -1;
+    const bool has_package_id = diag_read_int(
+        diag_cpu_topology_path(cpu, "physical_package_id").c_str(), &package_id);
+    const std::string thread_siblings =
+        diag_read_text(diag_cpu_topology_path(cpu, "thread_siblings_list").c_str());
+    const std::string core_siblings =
+        diag_read_text(diag_cpu_topology_path(cpu, "core_siblings_list").c_str());
+    long long max_freq = 0;
+    bool has_max_freq = diag_read_int(
+        diag_cpu_freq_path(cpu, "cpuinfo_max_freq").c_str(), &max_freq);
+    if (!has_max_freq) {
+        has_max_freq = diag_read_int(
+            diag_cpu_freq_path(cpu, "scaling_max_freq").c_str(), &max_freq);
+    }
+    long long cur_freq = 0;
+    const bool has_cur_freq = diag_read_int(
+        diag_cpu_freq_path(cpu, "scaling_cur_freq").c_str(), &cur_freq);
+    long long capacity = 0;
+    const bool has_capacity = diag_read_int(
+        ("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity")
+            .c_str(),
+        &capacity);
+    const bool is_isolated = diag_list_has_cpu(isolated, cpu);
+    std::string entry = "{\"cpu\":";
+    entry += std::to_string(cpu);
+    entry += ",\"online\":";
+    entry += online ? "true" : "false";
+    entry += ",\"coreId\":";
+    entry += diag_json_int_or_null(has_core_id, core_id);
+    entry += ",\"packageId\":";
+    entry += diag_json_int_or_null(has_package_id, package_id);
+    entry += ",\"threadSiblings\":";
+    entry += diag_json_string_or_null(thread_siblings);
+    entry += ",\"coreSiblings\":";
+    entry += diag_json_string_or_null(core_siblings);
+    entry += ",\"maxFreqKhz\":";
+    entry += diag_json_int_or_null(has_max_freq, max_freq);
+    entry += ",\"curFreqKhz\":";
+    entry += diag_json_int_or_null(has_cur_freq, cur_freq);
+    entry += ",\"capacity\":";
+    entry += diag_json_int_or_null(has_capacity, capacity);
+    entry += ",\"isolated\":";
+    entry += is_isolated ? "true" : "false";
+    entry += ",\"parked\":";
+    entry += (online && !is_isolated) ? "false" : "true";
+    entry += "}";
+    return entry;
+}
+
+std::string diag_thermal_json() {
+    std::string array = "[";
+    bool first = true;
+    DIR* directory = opendir("/sys/class/thermal");
+    if (directory != nullptr) {
+        struct dirent* entry = nullptr;
+        while ((entry = readdir(directory)) != nullptr) {
+            if (std::strncmp(entry->d_name, "thermal_zone", 12) != 0) {
+                continue;
+            }
+            const std::string base = std::string("/sys/class/thermal/") +
+                                     entry->d_name;
+            const std::string type = diag_read_text((base + "/type").c_str());
+            long long temp = 0;
+            if (!diag_read_int((base + "/temp").c_str(), &temp)) {
+                continue;
+            }
+            if (!first) {
+                array += ",";
+            }
+            first = false;
+            array += "{\"zone\":";
+            array += diag_json_string_or_null(entry->d_name);
+            array += ",\"type\":";
+            array += diag_json_string_or_null(type);
+            array += ",\"tempC\":";
+            array += diag_json_number(static_cast<double>(temp) / 1000.0);
+            array += "}";
+        }
+        closedir(directory);
+    }
+    array += "]";
+    return array;
+}
+
+std::string diag_power_json() {
+    const std::string base = "/sys/class/power_supply/battery/";
+    long long temp = 0;
+    const bool has_temp = diag_read_int((base + "temp").c_str(), &temp);
+    const std::string status = diag_read_text((base + "status").c_str());
+    long long capacity = 0;
+    const bool has_capacity = diag_read_int((base + "capacity").c_str(), &capacity);
+    std::string json = "{";
+    if (has_temp) {
+        json += "\"batteryTempC\":" +
+                diag_json_number(static_cast<double>(temp) / 10.0);
+    } else {
+        json += "\"batteryTempC\":null";
+    }
+    json += ",\"charging\":";
+    if (status.empty()) {
+        json += "null";
+    } else {
+        json += (status == "Charging" || status == "Full") ? "true" : "false";
+    }
+    json += ",\"capacityPct\":";
+    json += diag_json_int_or_null(has_capacity, capacity);
+    json += "}";
+    return json;
+}
+
+napi_value DiagEnable(napi_env env, napi_callback_info info) {
+    std::size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    bool enabled = false;
+    if (argc >= 1 && argv[0] != nullptr) {
+        napi_get_value_bool(env, argv[0], &enabled);
+    }
+    g_diag_enabled.store(enabled, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        g_diag_cells.clear();
+        g_diag_timeline.clear();
+    }
+    if (enabled) {
+        diag_timeline("diag-enable", "");
+    }
+    return undefined_value(env);
+}
+
+// P9-D: a 0 MHz clock field means "not sampled"; export null, not 0.
+std::string diag_json_positive_or_null(float value) {
+    return value > 0.0f ? diag_json_float(value) : std::string("null");
+}
+
+// P9-E: one cell as JSON.  Extracted from DiagReport so the export can
+// serialise the cells before the quality note is written and say exactly how
+// many of them the 1.8 MB size cap dropped.
+std::string diag_cell_json(const DiagCell& cell) {
+    std::string json;
+    // P10-C: one source of truth for the cell counters.  These are summed from
+    // the two direction records, never from a second per-pass accumulator.
+    const int dir_pin_attempts =
+        cell.dirs[0].pin_attempts + cell.dirs[1].pin_attempts;
+    const int dir_pin_failures =
+        cell.dirs[0].pin_failures + cell.dirs[1].pin_failures;
+    const int dir_landings_collided =
+        cell.dirs[0].landings_collided + cell.dirs[1].landings_collided;
+    json += "{\"row\":";
+    json += std::to_string(cell.row);
+    json += ",\"column\":";
+    json += std::to_string(cell.column);
+    json += ",\"cpuA\":";
+    json += std::to_string(cell.cpu_a);
+    json += ",\"cpuB\":";
+    json += std::to_string(cell.cpu_b);
+    json += ",\"samePhysical\":";
+    json += cell.same_physical ? "true" : "false";
+    json += ",\"primePair\":";
+    json += cell.prime_pair ? "true" : "false";
+    json += ",\"crossCluster\":";
+    json += cell.cross_cluster ? "true" : "false";
+    json += ",\"finalNs\":";
+    json += diag_json_float(cell.final_ns);
+    json += ",\"naReason\":";
+    json += diag_json_string_or_null(cell.na_reason);
+    // P8-A: per-pass bookkeeping, so an accepted pass that a later
+    // failed retry could not erase is still visible as evidence.
+    json += ",\"acceptedPasses\":";
+    json += std::to_string(cell.accepted_passes);
+    json += ",\"failedPasses\":";
+    json += std::to_string(cell.failed_passes);
+    json += ",\"pinAttemptsTotal\":";
+    json += std::to_string(dir_pin_attempts);
+    json += ",\"pinFailuresTotal\":";
+    json += std::to_string(dir_pin_failures);
+    json += ",\"landingsCollided\":";
+    json += std::to_string(dir_landings_collided);
+    json += ",\"dirs\":[";
+    for (int dir_index = 0; dir_index < 2; ++dir_index) {
+        if (dir_index != 0) {
+            json += ",";
+        }
+        const DiagDir& dir = cell.dirs[dir_index];
+        json += "{\"reverse\":";
+        json += dir.reverse ? "true" : "false";
+        json += ",\"ns\":";
+        json += diag_json_float(dir.ns);
+        json += ",\"naReason\":";
+        json += diag_json_string_or_null(dir.na_reason);
+        // P10-B: the pin errno and the kernel's affinity readback for this
+        // direction.  errno null = never attempted; allowed "[-1]" = readback
+        // failed, never omitted.
+        json += ",\"errno\":";
+        json += dir.pin_errno_valid ? std::to_string(dir.pin_errno)
+                                    : std::string("null");
+        json += ",\"wallMs\":";
+        json += std::to_string(dir.wall_ms);
+        json += ",\"keptRounds\":";
+        json += std::to_string(dir.kept_rounds);
+        json += ",\"discardedRounds\":";
+        json += std::to_string(dir.discarded_rounds);
+        json += ",\"iterationsUsed\":";
+        json += std::to_string(dir.iterations_used);
+        json += ",\"quantumNs\":";
+        json += diag_json_float(dir.quantum_ns);
+        json += ",\"levels\":";
+        json += std::to_string(dir.levels);
+        json += ",\"pinAttempts\":";
+        json += std::to_string(dir.pin_attempts);
+        json += ",\"pinFailures\":";
+        json += std::to_string(dir.pin_failures);
+        json += ",\"landedA\":";
+        json += std::to_string(dir.landed_a);
+        json += ",\"landedB\":";
+        json += std::to_string(dir.landed_b);
+        json += ",\"mhzBefore\":";
+        json += std::to_string(static_cast<long long>(dir.mhz_before));
+        json += ",\"mhzDuring\":";
+        json += std::to_string(static_cast<long long>(dir.mhz_during));
+        json += ",\"mhzAfter\":";
+        json += std::to_string(static_cast<long long>(dir.mhz_after));
+        json += ",\"retryWasteMs\":";
+        json += std::to_string(dir.retry_waste_ms);
+        json += ",\"coarseSteps\":";
+        json += std::to_string(dir.coarse_steps);
+        json += ",\"confidence\":";
+        json += diag_json_string_or_null(dir.confidence);
+        // P8-D: pin evidence.  reqMask* is the affinity code the
+        // direction actually asked for, allowed* the mask the kernel
+        // read back, targetCore* the physical core it expected,
+        // windowWaitMs how much of the direction wall went into the
+        // retry window, pairCalls how many run_pair() calls the
+        // direction really made.
+        json += ",\"reqMaskA\":";
+        json += std::to_string(dir.req_mask_a);
+        json += ",\"reqMaskB\":";
+        json += std::to_string(dir.req_mask_b);
+        json += ",\"allowedA\":";
+        json += diag_json_string_or_null(dir.allowed_a);
+        json += ",\"allowedB\":";
+        json += diag_json_string_or_null(dir.allowed_b);
+        json += ",\"targetCoreA\":";
+        json += std::to_string(dir.target_core_a);
+        json += ",\"targetCoreB\":";
+        json += std::to_string(dir.target_core_b);
+        json += ",\"windowWaitMs\":";
+        json += std::to_string(dir.window_wait_ms);
+        json += ",\"pairCalls\":";
+        json += std::to_string(dir.pair_calls);
+        json += ",\"landingsCollided\":";
+        json += std::to_string(dir.landings_collided);
+        // P9-D: per-direction clock evidence.  The old slotMhz* keys are kept
+        // for compatibility; slotMinMhz/slotMaxMhz are the same values under
+        // the names the audit asked for.  A value of 0 means "not sampled"
+        // and is exported as null.
+        json += ",\"clock\":{\"slotMhzMin\":";
+        json += diag_json_positive_or_null(dir.clock.slot_min_mhz);
+        json += ",\"slotMhzMed\":";
+        json += diag_json_positive_or_null(dir.clock.slot_med_mhz);
+        json += ",\"slotMhzMax\":";
+        json += diag_json_positive_or_null(dir.clock.slot_max_mhz);
+        json += ",\"slotMinMhz\":";
+        json += diag_json_positive_or_null(dir.clock.slot_min_mhz);
+        json += ",\"slotMaxMhz\":";
+        json += diag_json_positive_or_null(dir.clock.slot_max_mhz);
+        json += ",\"refPeakMhz\":";
+        json += diag_json_positive_or_null(dir.clock.ref_peak_mhz);
+        json += ",\"dropsStrict\":";
+        json += std::to_string(dir.clock.drops_strict);
+        json += ",\"dropsRelaxed\":";
+        json += std::to_string(dir.clock.drops_relaxed);
+        json += ",\"softAccepts\":";
+        json += std::to_string(dir.clock.soft_accepts);
+        json += "}}";
+    }
+    json += "]}";
+    return json;
+}
+
+// The whole snapshot as one JSON string.  Built by hand (no JSON library is
+// linked in this module) with every string escaped; the size is capped at
+// 1.8 MB by dropping trailing cells, and cellsTruncated/cellsKept/cellsDropped
+// record exactly how many survived.
+napi_value DiagReport(napi_env env, napi_callback_info) {
+    std::string json;
+    try {
+        const int na_cells = g_shared.na_cells.load(std::memory_order_relaxed);
+        const int single_side_na =
+            g_shared.single_side_na.load(std::memory_order_relaxed);
+        const int both_side_na =
+            g_shared.both_side_na.load(std::memory_order_relaxed);
+        const int thin_cells = g_shared.thin_cells.load(std::memory_order_relaxed);
+        const int pin_failed_cells =
+            g_shared.pin_failed_cells.load(std::memory_order_relaxed);
+        const int budget_skips =
+            g_shared.budget_skips.load(std::memory_order_relaxed);
+        const int clock_dips = g_shared.clock_dips.load(std::memory_order_relaxed);
+        const int discarded_rounds =
+            g_shared.discarded_rounds.load(std::memory_order_relaxed);
+        const int violations = g_shared.violations.load(std::memory_order_relaxed);
+        const int quality_flags =
+            g_shared.quality_flags.load(std::memory_order_relaxed);
+        const float kept_mean_mhz =
+            g_shared.clock_kept_mean_mhz.load(std::memory_order_relaxed);
+        std::string note;
+        std::vector<float> matrix;
+        int matrix_n = 0;
+        std::string csv;
+        {
+            std::lock_guard<std::mutex> lock(g_shared.mutex);
+            note = g_shared.quality_note;
+            matrix = g_shared.matrix;
+            matrix_n = g_shared.n;
+            csv = g_shared.csv;
+        }
+        std::vector<DiagCell> cells;
+        std::vector<DiagTimelineEntry> timeline;
+        std::vector<ThreadPairResult> thread_pairs;
+        std::string mode;
+        int run_n = 0;
+        long long run_iterations = 0;
+        long long run_runs = 0;
+        long long started_ms = 0;
+        long long ended_ms = 0;
+        bool run_aborted = false;
+        bool ran = false;
+        int na_count_source = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_diag_mutex);
+            if (g_diag_enabled.load(std::memory_order_relaxed)) {
+                cells = g_diag_cells;
+                timeline = g_diag_timeline;
+            }
+            thread_pairs = g_diag_thread_pairs;
+            mode = g_diag_mode;
+            run_n = g_diag_n;
+            run_iterations = g_diag_iterations;
+            run_runs = g_diag_runs;
+            started_ms = g_diag_started_ms;
+            ended_ms = g_diag_ended_ms;
+            run_aborted = g_diag_aborted;
+            ran = g_diag_ran;
+            na_count_source = g_diag_na_source;
+        }
+        // P9-D: the exported peak is the run-end snapshot plus every
+        // direction's own reference/slot peak, so clockPeakMhz can never say
+        // 0 while a dirs[].clock.refPeakMhz in the same report says 1966.
+        // Unknown stays null.
+        float peak_mhz = 0.0f;
+        {
+            const long long stored_peak =
+                g_diag_clock_peak_mhz.load(std::memory_order_relaxed);
+            if (stored_peak > 0) {
+                peak_mhz = static_cast<float>(stored_peak);
+            }
+            for (const DiagCell& cell : cells) {
+                for (const DiagDir& dir : cell.dirs) {
+                    peak_mhz = std::max(peak_mhz, dir.clock.ref_peak_mhz);
+                    peak_mhz = std::max(peak_mhz, dir.clock.slot_max_mhz);
+                }
+            }
+        }
+        // Quality accounting (P6-B).  Every number the quality note prints
+        // must be recomputable from this JSON, so the direction-level sums
+        // are written next to the cell-level counters instead of leaving a
+        // reader to wonder why they differ: one failed direction is counted
+        // once, and one cell is counted once even when both directions
+        // failed.  retryWasteMs is likewise split into the part the
+        // directions accounted for and the part spent outside them (the
+        // recovery sweep, discovery and gating).
+        int pin_failures_dirs = 0;
+        // P10-C: direction-level sums for the self-consistent counters.
+        int pin_attempts_dirs = 0;
+        int landings_collided_dirs = 0;
+        // P7-E6: per-direction discarded-round sum, so the run-level
+        // counter (which also counts warmup/coarse ladders) can be audited.
+        int discarded_rounds_dirs = 0;
+        // P7-E8: number of direction records that only passed via the
+        // tier-3 very-low fallback (cluster-internal pinning).
+        int very_low_dirs = 0;
+        long long retry_waste_dirs_ms = 0;
+        for (const DiagCell& cell : cells) {
+            for (int dir_index = 0; dir_index < 2; ++dir_index) {
+                pin_failures_dirs += cell.dirs[dir_index].pin_failures;
+                pin_attempts_dirs += cell.dirs[dir_index].pin_attempts;
+                landings_collided_dirs += cell.dirs[dir_index].landings_collided;
+                discarded_rounds_dirs +=
+                    cell.dirs[dir_index].discarded_rounds;
+                if (cell.dirs[dir_index].confidence == "very-low") {
+                    ++very_low_dirs;
+                }
+                retry_waste_dirs_ms += cell.dirs[dir_index].retry_waste_ms;
+            }
+        }
+        // P9-E: serialise the per-cell detail first, so the quality note can
+        // name how many cells the ~1.8 MB cap dropped and the JSON can export
+        // cellsKept/cellsDropped instead of a bare boolean.
+        std::string cells_json;
+        bool cells_truncated = false;
+        std::size_t cells_kept = 0;
+        {
+            const std::size_t cell_budget = 1800000;
+            const std::size_t prefix_reserve = 32768;
+            for (std::size_t index = 0; index < cells.size(); ++index) {
+                const std::string one = diag_cell_json(cells[index]);
+                if (cells_json.size() + one.size() + prefix_reserve >
+                    cell_budget) {
+                    cells_truncated = true;
+                    break;
+                }
+                if (index != 0) {
+                    cells_json += ",";
+                }
+                cells_json += one;
+                ++cells_kept;
+            }
+        }
+        const std::size_t cells_dropped = cells.size() - cells_kept;
+        if (cells_truncated) {
+            note += " 逐格明细已截断 " +
+                    std::to_string(static_cast<long long>(cells_dropped)) +
+                    " 格（cellsKept=" +
+                    std::to_string(static_cast<long long>(cells_kept)) +
+                    "，完整矩阵见 matrix）";
+        }
+        const long long now_ms = steady_now_ns() / 1000000;
+        json.reserve(32768);
+        json += "{\"schema\":\"cl-diag-3\",\"generatedAtMs\":";
+        json += std::to_string(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        json += ",\"app\":{\"version\":";
+        {
+            std::lock_guard<std::mutex> lock(g_diag_mutex);
+            // P9-A: the bundle's real version, or null when ArkTS has not
+            // reported it yet.  Never the old hard-coded "1.0".
+            json += g_diag_app_version_set
+                        ? diag_json_string_or_null(g_diag_app_version)
+                        : std::string("null");
+            json += ",\"versionCode\":";
+            json += g_diag_app_version_code_set
+                        ? std::to_string(g_diag_app_version_code)
+                        : std::string("null");
+        }
+        json += ",\"deviceInfo\":";
+        {
+            const int cores = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+            long long line = 0;
+            diag_read_int("/sys/devices/system/cpu/cpu0/cache/index0/"
+                          "coherency_line_size",
+                          &line);
+            char info[96] = {};
+            std::snprintf(info, sizeof(info), "%d|%lld|%s", cores, line,
+                          architecture_name().c_str());
+            json += diag_json_string_or_null(info);
+        }
+        json += "},\"device\":{\"model\":";
+        json += diag_json_string_or_null(diag_deviceinfo("OH_GetProductModel"));
+        json += ",\"brand\":";
+        json += diag_json_string_or_null(diag_deviceinfo("OH_GetBrand"));
+        json += ",\"soc\":";
+        json += diag_json_string_or_null(
+            diag_read_text("/proc/device-tree/compatible"));
+        json += ",\"osVersion\":";
+        json += diag_json_string_or_null(diag_deviceinfo("OH_GetOSFullName"));
+        json += ",\"apiLevel\":";
+        json += diag_json_string_or_null(diag_api_level());
+        json += ",\"abi\":";
+        json += diag_json_string_or_null(diag_deviceinfo("OH_GetAbiList"));
+        json += ",\"fingerprint\":";
+        json += diag_json_string_or_null(
+            diag_deviceinfo("OH_GetDistributionOSVersion"));
+        json += "},\"cpu\":{\"nproc\":";
+        json += std::to_string(static_cast<long long>(sysconf(_SC_NPROCESSORS_ONLN)));
+        json += ",\"possible\":";
+        json += diag_json_string_or_null(
+            diag_read_text("/sys/devices/system/cpu/possible"));
+        json += ",\"present\":";
+        json += diag_json_string_or_null(
+            diag_read_text("/sys/devices/system/cpu/present"));
+        json += ",\"online\":";
+        json += diag_json_string_or_null(
+            diag_read_text("/sys/devices/system/cpu/online"));
+        json += ",\"allowedMask\":";
+        {
+            std::string allowed;
+            std::size_t at = 0;
+            const std::string status =
+                diag_read_text("/proc/self/status");
+            const std::string key = "Cpus_allowed_list:";
+            at = status.find(key);
+            if (at != std::string::npos) {
+                at += key.size();
+                while (at < status.size() &&
+                       (status[at] == ' ' || status[at] == '\t')) {
+                    ++at;
+                }
+                const std::size_t end = status.find('\n', at);
+                allowed = status.substr(at, end == std::string::npos
+                                               ? std::string::npos
+                                               : end - at);
+            }
+            json += diag_json_string_or_null(allowed);
+        }
+        json += ",\"cpusetEffective\":";
+        {
+            std::string effective =
+                diag_read_text("/sys/fs/cgroup/cpuset.cpus.effective");
+            if (effective.empty()) {
+                effective =
+                    diag_read_text("/dev/cpuset/foreground/cpus");
+            }
+            json += diag_json_string_or_null(effective);
+        }
+        json += ",\"cores\":[";
+        {
+            const std::string isolated =
+                diag_read_text("/sys/devices/system/cpu/isolated");
+            const int cpu_total = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+            for (int cpu = 0; cpu < cpu_total && cpu < 256; ++cpu) {
+                if (cpu != 0) {
+                    json += ",";
+                }
+                json += diag_core_json(cpu, isolated);
+            }
+        }
+        json += "]},\"thermal\":";
+        json += diag_thermal_json();
+        json += ",\"power\":";
+        json += diag_power_json();
+        json += ",\"run\":{\"mode\":";
+        json += diag_json_string_or_null(mode);
+        json += ",\"n\":";
+        json += std::to_string(static_cast<long long>(run_n));
+        json += ",\"iterations\":";
+        json += std::to_string(run_iterations);
+        json += ",\"runs\":";
+        json += std::to_string(run_runs);
+        json += ",\"startedAtMs\":";
+        json += started_ms > 0 ? std::to_string(started_ms) : std::string("null");
+        json += ",\"endedAtMs\":";
+        json += ended_ms > 0 ? std::to_string(ended_ms) : std::string("null");
+        json += ",\"elapsedMs\":";
+        json += (started_ms > 0 && ended_ms >= started_ms)
+                    ? std::to_string(ended_ms - started_ms)
+                    : std::string("null");
+        // P9-B: stage breakdown of the run window.  The seven fields are
+        // disjoint and sum to elapsedMs; each is null when no run completed.
+        {
+            const bool stage_window_ok =
+                ran && started_ms > 0 && ended_ms >= started_ms;
+            const auto stage_value = [stage_window_ok](const std::atomic<long long>& value) {
+                return stage_window_ok
+                           ? std::to_string(value.load(std::memory_order_relaxed))
+                           : std::string("null");
+            };
+            json += ",\"stages\":{\"setupMs\":";
+            json += stage_value(g_diag_stage_setup_ms);
+            json += ",\"pinWaitMs\":";
+            json += stage_value(g_diag_stage_pin_wait_ms);
+            json += ",\"measureMs\":";
+            json += stage_value(g_diag_stage_measure_ms);
+            json += ",\"recoveryMs\":";
+            json += stage_value(g_diag_stage_recovery_ms);
+            json += ",\"slowPlateauMs\":";
+            json += stage_value(g_diag_stage_slow_plateau_ms);
+            json += ",\"cooldownMs\":";
+            json += stage_value(g_diag_stage_cooldown_ms);
+            json += ",\"otherMs\":";
+            json += stage_value(g_diag_stage_other_ms);
+            json += "}";
+        }
+        // P9-C: matrix[w][v] carries the direction (w,v) sample; the
+        // aggregate quality numbers are derived from the same cell records.
+        json += ",\"valueSource\":\"direction\"";
+        json += ",\"retryWasteMs\":";
+        json += std::to_string(retry_waste_ms());
+        json += ",\"retryWasteDirsMs\":";
+        json += std::to_string(retry_waste_dirs_ms);
+        json += ",\"retryWasteOtherMs\":";
+        json += std::to_string(retry_waste_ms() > retry_waste_dirs_ms
+                                   ? retry_waste_ms() - retry_waste_dirs_ms
+                                   : 0LL);
+        json += ",\"retryWasteLimitMs\":";
+        json += std::to_string(static_cast<long long>(
+            g_retry_waste_limit_ms.load(std::memory_order_relaxed)));
+        json += ",\"aborted\":";
+        json += run_aborted ? "true" : "false";
+        json += ",\"ran\":";
+        json += ran ? "true" : "false";
+        json += ",\"quality\":{\"flags\":";
+        json += std::to_string(static_cast<long long>(quality_flags));
+        // P9-C: the set bits expanded by name and meaning, so an external
+        // reader never has to open cl_bench.cpp for the bit table.
+        {
+            const struct FlagText {
+                int bit;
+                const char* name;
+                const char* text;
+            } flag_texts[] = {
+                {kQualityNaRatio, "NaRatio", "N/A 比例过高"},
+                {kQualitySingleSided, "SingleSided", "某格只有单方向可用"},
+                {kQualityClockDip, "ClockDip", "轮次在未升频的时钟上运行"},
+                {kQualitySlowCell, "SlowCell", "某格始终处于慢平台"},
+                {kQualityDiscard, "Discard", "被丢弃轮次过多"},
+                {kQualityViolation, "Violation", "放置监视触发"},
+                {kQualityBudget, "Budget", "墙钟预算截断本轮"},
+                {kQualityThin, "Thin", "已绑核但可用轮次不足"},
+                {kQualityRecovery, "Recovery", "恢复扫描异常跳过"},
+            };
+            json += ",\"flagsDict\":[";
+            bool first_flag_text = true;
+            for (const FlagText& entry : flag_texts) {
+                if ((quality_flags & entry.bit) == 0) {
+                    continue;
+                }
+                if (!first_flag_text) {
+                    json += ",";
+                }
+                first_flag_text = false;
+                json += "{\"bit\":";
+                json += std::to_string(static_cast<long long>(entry.bit));
+                json += ",\"name\":";
+                json += diag_json_string_or_null(entry.name);
+                json += ",\"text\":";
+                json += diag_json_string_or_null(entry.text);
+                json += "}";
+            }
+            json += "]";
+        }
+        json += ",\"note\":";
+        json += diag_json_string_or_null(note);
+        json += ",\"naCells\":";
+        json += std::to_string(static_cast<long long>(na_cells));
+        json += ",\"singleSideNa\":";
+        json += std::to_string(static_cast<long long>(single_side_na));
+        json += ",\"bothSideNa\":";
+        json += std::to_string(static_cast<long long>(both_side_na));
+        json += ",\"budgetSkips\":";
+        json += std::to_string(static_cast<long long>(budget_skips));
+        json += ",\"clockDips\":";
+        json += std::to_string(static_cast<long long>(clock_dips));
+        json += ",\"clockSoftAccepts\":";
+        json += std::to_string(static_cast<long long>(
+            g_shared.clock_soft_accepts.load(std::memory_order_relaxed)));
+        json += ",\"thinCells\":";
+        json += std::to_string(static_cast<long long>(thin_cells));
+        json += ",\"pinFailedCells\":";
+        json += std::to_string(static_cast<long long>(pin_failed_cells));
+        json += ",\"discardedRounds\":";
+        json += std::to_string(static_cast<long long>(discarded_rounds));
+        json += ",\"discardedRoundsDirs\":";
+        json += std::to_string(discarded_rounds_dirs);
+        // P9-C: rounds discarded outside any direction record (warmup / coarse
+        // ladders), so discardedRounds == dirs sum + outside sum.
+        json += ",\"discardedRoundsOutsideDirs\":";
+        json += std::to_string(
+            discarded_rounds > discarded_rounds_dirs
+                ? static_cast<long long>(discarded_rounds) -
+                      discarded_rounds_dirs
+                : 0LL);
+        json += ",\"countSource\":";
+        json += na_count_source == 1 ? "\"cells\"" : "\"matrix\"";
+        json += ",\"violations\":";
+        json += std::to_string(static_cast<long long>(violations));
+        json += ",\"clockKeptMeanMhz\":";
+        json += diag_json_float(kept_mean_mhz);
+        json += ",\"clockPeakMhz\":";
+        json += peak_mhz > 0.0f ? diag_json_float(peak_mhz)
+                              : std::string("null");
+        json += ",\"pinSoftAccepts\":";
+        json += std::to_string(static_cast<long long>(
+            g_pin_soft_accepts.load(std::memory_order_relaxed)));
+        json += ",\"recoveryFailedCells\":";
+        json += std::to_string(static_cast<long long>(
+            g_shared.recovery_failed_cells.load(std::memory_order_relaxed)));
+        json += ",\"relaxedCells\":";
+        json += std::to_string(static_cast<long long>(
+            g_shared.relaxed_cells.load(std::memory_order_relaxed)));
+        json += ",\"pinLandingMismatchCells\":";
+        json += std::to_string(static_cast<long long>(
+            g_shared.pin_landing_mismatch_cells.load(
+                std::memory_order_relaxed)));
+        json += ",\"pinMaskRejectedCells\":";
+        json += std::to_string(static_cast<long long>(
+            g_shared.pin_mask_rejected_cells.load(
+                std::memory_order_relaxed)));
+        json += ",\"pinConflictCells\":";
+        json += std::to_string(static_cast<long long>(final_conflict_cells()));
+        // P10-C: smtSplitAttempts has one source - the direction records.
+        // The old global g_smt_collisions also counted repair-loop retries and
+        // therefore double-booked against dirs[].landingsCollided.
+        json += ",\"smtSplitAttempts\":";
+        json += std::to_string(landings_collided_dirs);
+        json += ",\"pinAttemptsDirs\":";
+        json += std::to_string(pin_attempts_dirs);
+        json += ",\"landingsCollidedDirs\":";
+        json += std::to_string(landings_collided_dirs);
+        json += ",\"pinFailuresDirs\":";
+        json += std::to_string(pin_failures_dirs);
+        json += ",\"counters\":{\"pinAttemptsTotal\":\"dirsSum\","
+                "\"pinFailuresTotal\":\"dirsSum\","
+                "\"landingsCollided\":\"dirsSum\","
+                "\"smtSplitAttempts\":\"dirsSum\"}";
+        json += ",\"veryLowDirs\":";
+        json += std::to_string(very_low_dirs);
+        json += "},\"cells\":[";
+        json += cells_json;
+        json += "],\"cellsTruncated\":";
+        json += cells_truncated ? "true" : "false";
+        json += ",\"cellsKept\":";
+        json += std::to_string(static_cast<long long>(cells_kept));
+        json += ",\"cellsDropped\":";
+        json += std::to_string(static_cast<long long>(cells_dropped));
+        json += ",\"threadPairs\":[";
+        for (std::size_t index = 0; index < thread_pairs.size(); ++index) {
+            if (index != 0) {
+                json += ",";
+            }
+            json += "{\"first\":";
+            json += std::to_string(thread_pairs[index].first);
+            json += ",\"second\":";
+            json += std::to_string(thread_pairs[index].second);
+            json += ",\"ns\":";
+            json += diag_json_float(thread_pairs[index].latency_ns);
+            json += "}";
+        }
+        json += "],\"timeline\":[";
+        for (std::size_t index = 0; index < timeline.size(); ++index) {
+            if (index != 0) {
+                json += ",";
+            }
+            json += "{\"tMs\":";
+            json += std::to_string(timeline[index].t_ms);
+            json += ",\"event\":";
+            json += diag_json_string_or_null(timeline[index].event);
+            json += ",\"detail\":";
+            json += diag_json_string_or_null(timeline[index].detail);
+            json += "}";
+        }
+        json += "]},\"matrix\":[";
+        for (int row = 0; row < matrix_n; ++row) {
+            if (row != 0) {
+                json += ",";
+            }
+            json += "[";
+            for (int column = 0; column < matrix_n; ++column) {
+                if (column != 0) {
+                    json += ",";
+                }
+                const std::size_t cell_index =
+                    static_cast<std::size_t>(row) * matrix_n + column;
+                json += cell_index < matrix.size()
+                            ? diag_json_float(matrix[cell_index])
+                            : std::string("null");
+            }
+            json += "]";
+        }
+        json += "],\"csv\":";
+        json += diag_json_string_or_null(csv);
+        json += "}";
+    } catch (...) {
+        json = "{\"schema\":\"cl-diag-3\",\"error\":\"internal\"}";
+    }
+    return make_string(env, json);
+}
+
+// P9-A: ArkTS reports the real bundle identity before exporting a report.
+// Either argument may be omitted; an omitted one stays null in the report.
+napi_value BenchDiagSetAppInfo(napi_env env, napi_callback_info info) {
+    std::size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string version;
+    bool version_ok = false;
+    long long version_code = 0;
+    bool version_code_ok = false;
+    if (argc >= 1 && argv[0] != nullptr) {
+        napi_valuetype type = napi_undefined;
+        if (napi_typeof(env, argv[0], &type) == napi_ok && type == napi_string) {
+            std::size_t length = 0;
+            if (napi_get_value_string_utf8(env, argv[0], nullptr, 0, &length) ==
+                napi_ok) {
+                std::string buffer(length + 1, '\0');
+                if (napi_get_value_string_utf8(env, argv[0], buffer.data(),
+                                               buffer.size(), &length) ==
+                    napi_ok) {
+                    buffer.resize(length);
+                    version = buffer;
+                    version_ok = true;
+                }
+            }
+        }
+    }
+    if (argc >= 2 && argv[1] != nullptr) {
+        int64_t code = 0;
+        if (read_int(env, argv[1], &code)) {
+            version_code = static_cast<long long>(code);
+            version_code_ok = true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        if (version_ok) {
+            g_diag_app_version = version;
+            g_diag_app_version_set = true;
+        }
+        if (version_code_ok) {
+            g_diag_app_version_code = version_code;
+            g_diag_app_version_code_set = true;
+        }
+    }
+    return undefined_value(env);
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"version", nullptr, GetVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -3988,6 +7665,10 @@ napi_value Init(napi_env env, napi_value exports) {
         {"probeCores", nullptr, ProbeCores, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"probeThreads", nullptr, ProbeThreads, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"coreTopology", nullptr, CoreTopology, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"benchQuality", nullptr, BenchQuality, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"diagEnable", nullptr, DiagEnable, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"diagReport", nullptr, DiagReport, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"benchDiagSetAppInfo", nullptr, BenchDiagSetAppInfo, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     OH_LOG_Print(LOG_APP, LOG_INFO, kDomain, kTag, "libclbench loaded");

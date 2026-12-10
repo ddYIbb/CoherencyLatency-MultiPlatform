@@ -33,3 +33,11 @@ export const probeCores: () => number[];
 export const probeThreads: () => number[];
 /** 探测到的 CPU 拓扑："CPU:物理核;..."，同一物理核出现两次即为超线程兄弟 */
 export const coreTopology: () => string;
+/** 开关逐格诊断明细采集，默认关。须在 start() 之前调用。 */
+export const diagEnable: (on: boolean) => void;
+/** 返回诊断报告 JSON 字符串（schema "cl-diag-3"）。任何时候都可调用，未跑过测试时也会返回设备/CPU 快照。 */
+export const diagReport: () => string;
+/** 导出前由 ArkTS 传入真实 bundle 身份；不调用则报告中 app.version / app.versionCode 为 null。 */
+export const benchDiagSetAppInfo: (versionName: string, versionCode: number) => void;
+/** 本次运行的质量判定 JSON（schema 由 C++ 侧给出），仅运行结束后有意义 */
+export const benchQuality: () => string;

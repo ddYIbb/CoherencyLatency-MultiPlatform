@@ -2,7 +2,7 @@
   "string": [
     {
       "name": "app_name",
-      "value": "核间延迟"
+      "value": "CoherencyLatency"
     }
   ]
 }
