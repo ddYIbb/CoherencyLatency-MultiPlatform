@@ -71,7 +71,7 @@ Notes:
 
 ## Download
 
-Latest release: 1.1.1216 (Release tag [v1.1.1216](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.1.1216)) — one version number across macOS / Windows / Android / HarmonyOS, seven product assets plus `SHA256SUMS.txt` (Release assets contain no HarmonyOS files).
+Latest release: 1.1.1216 (Release tag [v1.1.1216](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.1.1216)) — one version number across macOS / Windows / Android / HarmonyOS, six product assets plus `SHA256SUMS.txt` (Release assets contain no HarmonyOS files).
 
 | Platform | Release asset |
 |---|---|
@@ -82,7 +82,6 @@ Latest release: 1.1.1216 (Release tag [v1.1.1216](https://github.com/ddYIbb/Cohe
 | Android (CLI) | [CoherencyLatency-Android-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-Android-v1.1.1216.zip) |
 | Android (GUI) | [CoherencyLatency-Android-UI-v1.1.1216.apk](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-Android-UI-v1.1.1216.apk) |
 | HarmonyOS | [HUAWEI AppGallery (no HarmonyOS files; no file downloads of any kind)](https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency) |
-| All products | [CoherencyLatency-QuanBuChengPin-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-QuanBuChengPin-v1.1.1216.zip) |
 
 The macOS download is a zip containing a native executable. If Gatekeeper blocks the first launch, right-click the file and choose **Open**, or run `xattr -dr com.apple.quarantine CoherencyLatency`.
 

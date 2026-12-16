@@ -71,7 +71,7 @@
 
 ## 下载
 
-最新版本：1.1.1216（Release 标签 [v1.1.1216](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.1.1216)），四个平台统一版本号，共 7 个成品资产 + `SHA256SUMS.txt`（Release 资产中没有鸿蒙文件）。
+最新版本：1.1.1216（Release 标签 [v1.1.1216](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.1.1216)），四个平台统一版本号，共 6 个成品资产 + `SHA256SUMS.txt`（Release 资产中没有鸿蒙文件）。
 
 | 平台 | Release 文件 |
 |---|---|
@@ -82,7 +82,6 @@
 | Android（命令行） | [CoherencyLatency-Android-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-Android-v1.1.1216.zip) |
 | Android（图形界面） | [CoherencyLatency-Android-UI-v1.1.1216.apk](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-Android-UI-v1.1.1216.apk) |
 | 鸿蒙 | [华为应用市场（Release 资产中没有鸿蒙文件，不提供任何文件下载，不含 zip / HAP）](https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency) |
-| 全部成品 | [CoherencyLatency-QuanBuChengPin-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-QuanBuChengPin-v1.1.1216.zip) |
 
 macOS 版下载后解压得到一个可执行文件。如果首次打开被 Gatekeeper 拦截，请右键选择“打开”，或执行 `xattr -dr com.apple.quarantine CoherencyLatency` 清除隔离属性。
 
