@@ -239,7 +239,10 @@ final class HeatMatrixView extends View {
                         text = "·";
                         textColor = tertiaryColor;
                     } else {
-                        fill = flat ? HEAT_GREEN : heatColor(value, minimum, maximum);
+                        // task-38: the heat ramp is fed the same two-step UI
+                        // value (0.25 ns, then one decimal) as the cell text.
+                        final float shown = uiValue(value);
+                        fill = flat ? HEAT_GREEN : heatColor(shown, minimum, maximum);
                         text = formatLatencyUi(value);
                         textColor = 0xFFFFFFFF;
                     }
@@ -313,5 +316,20 @@ final class HeatMatrixView extends View {
             builder.append('.').append(fraction);
         }
         return builder.toString();
+    }
+
+    /**
+     * task-38: numeric UI value of a cell.  Quantise to 0.25 ns first (same
+     * rule as formatLatencyUi), then round to one decimal, so the heat ramp
+     * is driven by the number the cell shows:
+     * 50 -> 50, 50.25 -> 50.3, 50.5 -> 50.5, 50.75 -> 50.8.
+     * NaN and negative values pass through untouched.
+     */
+    static float uiValue(float value) {
+        if (value != value || value < 0f) {
+            return value;
+        }
+        double quantized = Math.floor(value * 4d + 0.5d) / 4d;
+        return (float) (Math.round(quantized * 10d) / 10d);
     }
 }

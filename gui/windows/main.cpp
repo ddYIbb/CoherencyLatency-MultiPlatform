@@ -2354,8 +2354,12 @@ void PaintMatrix(HDC hdc, const RECT& dirty) {
                 const bool measured = (i != j) && ValidCell(value);
                 ARGB fill = g_palette.cellIdleBg;
                 if (measured) {
-                    fill = HeatColor(value, stats.valid ? stats.minimum : 0.0f,
-                                     stats.valid ? stats.maximum : 1.0f);
+                    // task-37: heat colour uses the twice-rounded UI value
+                    // (0.25 ns quantise, then one decimal) - the same value
+                    // NsText() shows in the cell.  Export paths are untouched.
+                    fill = HeatColor(cl_ui_value(value),
+                                     stats.valid ? cl_ui_value(stats.minimum) : 0.0f,
+                                     stats.valid ? cl_ui_value(stats.maximum) : 1.0f);
                 } else if ((i != j) && (value != value)) {
                     // NaN = the pair failed to produce a sample: paint the
                     // failure cell red like the Android HEAT_FAIL style.

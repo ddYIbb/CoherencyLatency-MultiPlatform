@@ -23,7 +23,7 @@ Release 中的 `CoherencyLatency-Windows-v1.1.1216.exe` 是一个单文件启动
 SHA-256（Release 中的 `CoherencyLatency-Windows-v1.1.1216.exe`）：
 
 ```text
-9ba7ae5a9f95736d3f76ebc8357ba8f4b6be8f9d846f70bd9e5c01525e14e396
+45a2e685da5447ff52f8c0ebb6a840dc68c37c3764670000c6ae1b5586697631
 ```
 
 官方 Release 另附 `SHA256SUMS.txt`，下载后应与之核对。

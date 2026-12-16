@@ -114,6 +114,15 @@ CL_API int cl_write_csv(const ClResult* result, const char* path,
    (50 / 50.25 / 50.5 / 50.75).  Returns the characters written (no NUL). */
 CL_API int cl_format_ns(float value_ns, char* buffer, int buffer_len);
 
+/* task-37 UI colour helper shared by both front ends: the numeric twin of
+   cl_format_ns().  A finite non-negative final value is quantised to 0.25 ns
+   and then rounded to ONE decimal (50 / 50.3 / 50.5 / 50.8), so the heat
+   colour of a matrix cell is computed from exactly the value the cell text
+   shows.  NaN / negative placeholders are returned untouched.  Export paths
+   keep using format_ns_final() on the once-quantised value and never call
+   this. */
+CL_API float cl_ui_value(float value_ns);
+
 #ifdef __cplusplus
 }
 #endif

@@ -477,4 +477,21 @@ int cl_format_ns(float value_ns, char* buffer, int buffer_len) {
                          rounded);
 }
 
+float cl_ui_value(float value_ns) {
+    // task-37: the numeric twin of cl_format_ns().  The heat colour of a
+    // matrix cell must be computed from the same twice-rounded value the cell
+    // text shows (quantise to 0.25 ns, then round to one decimal).  NaN /
+    // negative placeholders are returned untouched, like cl_quant_ns().
+    // CSV / terminal export never go through here.
+    if (value_ns != value_ns) {
+        return value_ns;
+    }
+    if (value_ns < 0.0f) {
+        return value_ns;
+    }
+    const double quantised = static_cast<double>(cl_quant_ns(value_ns));
+    const double rounded = std::floor(quantised * 10.0 + 0.5) / 10.0;
+    return static_cast<float>(rounded);
+}
+
 }  // extern "C"

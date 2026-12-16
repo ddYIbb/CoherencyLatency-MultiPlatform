@@ -3027,6 +3027,14 @@ struct Index {
   }
 
   /**
+   * task-36: numeric UI value = quantize to 0.25 ns, then round to 1 decimal.
+   * Used by both the cell/stat text and the heat-map color; exports never go through here.
+   */
+  private uiValue(value: number): number {
+    return Math.round(this.quantizeNs(value) * 10) / 10;
+  }
+
+  /**
    * task-270：UI 显示口径 —— 在量化值上再四舍五入到 1 位小数，整数不带 .0。
    * 50 -> 50、50.25 -> 50.3、50.5 -> 50.5、50.75 -> 50.8。
    * 导出（CSV / 诊断报告）不经这里：两处都是原生 format_ns_final() 产出的原文，
@@ -3034,7 +3042,7 @@ struct Index {
    * 出现 50 / 50.25 / 50.5 / 50.75 四种形态。
    */
   private fmtUi(value: number): string {
-    const rounded: number = Math.round(this.quantizeNs(value) * 10) / 10;
+    const rounded: number = this.uiValue(value);
     return rounded === Math.round(rounded) ? rounded.toFixed(0) : rounded.toFixed(1);
   }
 
@@ -3174,7 +3182,8 @@ struct Index {
     if (value <= 0) {
       return this.cellEmptyColor();
     }
-    return this.heatColor(value, this.minimum(), this.maximum());
+    // task-36: heat-map color must use the same twice-quantized UI values as the cell text.
+    return this.heatColor(this.uiValue(value), this.uiValue(this.minimum()), this.uiValue(this.maximum()));
   }
 
   private cellForeground(row: number, column: number): string {

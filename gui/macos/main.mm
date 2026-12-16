@@ -1003,8 +1003,13 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
             }
             const float minimum = stats.valid ? stats.minimum : value;
             const float maximum = stats.valid ? stats.maximum : value;
+            // task-37: heat colour uses the twice-rounded UI value (0.25 ns
+            // quantise, then one decimal) - the same value cl_format_ns()
+            // shows in the cell.  Export paths are untouched.
             CLFillCell(context, cellPath, x, y,
-                       CLHeatColour(value, minimum, maximum));
+                       CLHeatColour(cl_ui_value(value),
+                                    cl_ui_value(minimum),
+                                    cl_ui_value(maximum)));
 
             if (!showValues) {
                 continue;

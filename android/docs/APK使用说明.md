@@ -467,7 +467,7 @@ A：测量核心、参数含义、CSV 格式完全相同；APK 只是多了一�
 APK SHA-256：
 
 ```text
-8eaad8c78ab0c2fb3981029f01108ee4f5b57cf983a3a7ff1eceb78cf1c95035
+e1a4d47388ae15f9ce3db1cfd9824dd98895173a0d3b0ae9790484da8f40cbcf
 ```
 
 设备上可用 Termux 校验：

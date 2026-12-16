@@ -780,24 +780,22 @@ public class MainActivity extends Activity {
                 if (value != value) {
                     ++naCount;
                 } else if (value > 0f) {
-                    if (value < min) {
-                        min = value;
+                    // task-38: the heat ramp and the drawn number share the
+                    // two-step UI value (0.25 ns, then one decimal).
+                    final float ui = HeatMatrixView.uiValue(value);
+                    if (ui < min) {
+                        min = ui;
                     }
-                    if (value > max) {
-                        max = value;
+                    if (ui > max) {
+                        max = ui;
                     }
                 }
             }
         }
         naPairs = naCount;
         final boolean flat = !(max - min >= 1e-6f);
-        // task-28: min / max are summary statistics of the quantised final
-        // cells, so they are quantised like HarmonyOS refreshStats() before
-        // they feed the heat ramp (they are not shown as numbers).
-        if (min <= max) {
-            min = (float) quantizeNs(min);
-            max = (float) quantizeNs(max);
-        }
+        // task-38: min / max already are the two-step UI values that feed
+        // the heat ramp and the cell text; no further quantisation here.
         matrixView.setData(live, n, min, max, flat);
         updateMatrixNote();
     }
