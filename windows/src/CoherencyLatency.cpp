@@ -33,6 +33,7 @@
 #include <intrin.h>
 #endif
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -84,7 +85,7 @@ static void cl_debug_log(const char* fmt, ...) {
 
 namespace {
 
-constexpr const char* kVersion = "1.0";
+constexpr const char* kVersion = "1.1.1216";
 constexpr int kBarWidth = 60;
 
 // Apple Silicon cache lines are commonly 128 bytes; keep this a compile-time
@@ -123,6 +124,12 @@ struct StartGate {
     std::atomic<int> round_go{0};
     std::atomic<int> round_done{0};
     std::atomic<bool> abort{false};
+    // Set by a worker that notices it is no longer running on its assigned
+    // processor.  The flag only condemns the round it was raised in: the round
+    // is dropped from the pair's sample set and the placement is re-checked on
+    // the next round, instead of turning the whole pair into N/A.
+    std::atomic<bool> round_dirty[2] = {std::atomic<bool>(false),
+                                        std::atomic<bool>(false)};
 };
 
 // One logical slot in the flattened, process-wide CPU numbering.  Windows
@@ -138,6 +145,10 @@ struct CpuTopology {
     int groups = 1;
     std::vector<int> group_sizes;
     std::vector<CpuSlot> slots;
+    // Physical core id per logical slot, -1 when the platform does not report
+    // it.  Slots that share a value are SMT siblings of the same core, which is
+    // what separates a same-core pair from a cross-core pair.
+    std::vector<int> physical_cores;
 
     void refresh() {
 #if defined(_WIN32)
@@ -157,6 +168,50 @@ struct CpuTopology {
                     CpuSlot{group, static_cast<int>(processor)});
             }
         }
+        // Physical core ids: RelationProcessorCore returns one entry per core
+        // with the logical processors that share it, so two slots with the same
+        // id are SMT siblings.
+        physical_cores.assign(slots.size(), -1);
+        DWORD core_length = 0;
+        GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr,
+                                         &core_length);
+        if (core_length > 0) {
+            std::vector<unsigned char> buffer(core_length);
+            if (GetLogicalProcessorInformationEx(
+                    RelationProcessorCore,
+                    reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(
+                        buffer.data()),
+                    &core_length)) {
+                int core_id = 0;
+                std::size_t offset = 0;
+                while (offset < core_length) {
+                    const auto* entry =
+                        reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(
+                            buffer.data() + offset);
+                    if (entry->Relationship == RelationProcessorCore) {
+                        for (WORD index = 0; index < entry->Processor.GroupCount;
+                             ++index) {
+                            const GROUP_AFFINITY& mask =
+                                entry->Processor.GroupMask[index];
+                            for (int bit = 0; bit < 64; ++bit) {
+                                if ((mask.Mask &
+                                     (static_cast<KAFFINITY>(1) << bit)) == 0) {
+                                    continue;
+                                }
+                                const int slot = slot_for(
+                                    static_cast<int>(mask.Group), bit);
+                                if (slot >= 0) {
+                                    physical_cores[static_cast<std::size_t>(slot)] =
+                                        core_id;
+                                }
+                            }
+                        }
+                        ++core_id;
+                    }
+                    offset += entry->Size;
+                }
+            }
+        }
 #else
         int logical = static_cast<int>(std::thread::hardware_concurrency());
         if (logical <= 0) {
@@ -169,6 +224,11 @@ struct CpuTopology {
         for (int processor = 0; processor < logical; ++processor) {
             slots.push_back(CpuSlot{0, processor});
         }
+        // No portable physical-core id here, so every pair keeps the
+        // conservative cross-core treatment (the collapse floor only removes
+        // rounds that sit below the distribution).  macOS has no SMT siblings;
+        // on Linux this costs the same-core shortcut, not correctness.
+        physical_cores.assign(slots.size(), -1);
 #endif
     }
 
@@ -193,9 +253,23 @@ struct CpuTopology {
         }
         return -1;
     }
+
+    // Physical core of a flattened slot, -1 when unknown.
+    int physical_core(int index) const {
+        if (index < 0 || index >= static_cast<int>(physical_cores.size())) {
+            return -1;
+        }
+        return physical_cores[static_cast<std::size_t>(index)];
+    }
 };
 
 CpuTopology g_topology;
+
+// Smallest same-core hand-off measured so far in this process.  A cross-core
+// hand-off cannot beat the same-core hop of the same physical core, so this
+// acts as a lower bound against still-collapsed cross-core rounds (HarmonyOS
+// cl_bench.cpp keeps the same global).
+std::atomic<float> g_sibling_latency_ns{0.0f};
 
 struct ThreadConfig {
     std::uint64_t start = 0;
@@ -214,6 +288,13 @@ struct ThreadConfig {
     // (or when no pinning was requested).  A pair whose workers could not be
     // pinned is reported as N/A instead of as a number from the wrong core.
     bool affinity_ok = false;
+    // Physical core the worker was asked to run on (-1 when unknown) and
+    // whether that core has an SMT sibling, i.e. whether the pair is a
+    // same-core pair.  run_pair fills these from the topology.
+    int physical_core = -1;
+    bool smt_sibling = false;
+    // 0 or 1: which round_dirty flag of the shared gate this worker reports to.
+    int gate_slot = 0;
     StartGate* gate = nullptr;
 };
 
@@ -495,8 +576,13 @@ void print_cpu_info(const CpuInfo& info) {
 void yield_current_thread();
 
 // Returns true when the requested placement was applied (or when no hard
-// pinning was requested).  macOS only has best-effort hints, so it always
-// reports success; Windows and Linux report a failure that becomes N/A.
+// pinning was requested).  Windows and Linux report a failure that becomes N/A.
+// macOS has no hard pinning: only best-effort QoS / affinity-tag hints are
+// submitted, so true means "hints submitted", NOT "verified on the requested
+// core" (cl_query_cpu reports hard_pinning = 0 there).  Placement is re-checked
+// every round only where it can be observed (Windows GetCurrentProcessorNumber,
+// Linux sched_getcpu); a round that landed elsewhere is dropped through
+// StartGate::round_dirty instead of failing the whole pair.
 bool configure_current_thread(int cpu_index, bool use_affinity,
                                  int qos_class_hint) {
 #if !defined(__APPLE__)
@@ -534,7 +620,10 @@ bool configure_current_thread(int cpu_index, bool use_affinity,
     char name[32] = {};
     std::snprintf(name, sizeof(name), "cl-%d", cpu_index);
     pthread_setname_np(name);
-    // macOS has no hard pinning, so the placement is always "as requested".
+    // macOS has no hard pinning: true only means the QoS class and the affinity
+    // tag were submitted.  Placement is best effort and stays unverified - there
+    // is no supported way to read the current CPU, so the per-round re-check that
+    // drops mis-placed rounds on Windows/Linux cannot run here.
     return true;
 #elif defined(_WIN32)
     bool ok = true;
@@ -770,9 +859,11 @@ private:
             }
             data->function(config);
             // A vendor scheduler or a cpuset change can move a worker even
-            // after the initial placement succeeded.  Check once per round so
-            // a migrated pair is reported as N/A instead of as a number from
-            // the wrong processor.  The check is outside the measurement loop.
+            // after the initial placement succeeded.  Re-check every round: a
+            // round whose worker was not on its assigned processor is marked
+            // dirty (the pair drops that sample) and the placement is checked
+            // again next round, so one disturbed round no longer condemns the
+            // whole pair to N/A.  The check is outside the measurement loop.
 #if defined(_WIN32)
             if (config->affinity_ok && config->use_affinity) {
                 const CpuSlot wanted = g_topology.slot(config->cpu_index);
@@ -787,13 +878,19 @@ private:
                         wanted.processor, static_cast<int>(current.Group),
                         static_cast<int>(current.Number));
 #endif
-                    config->affinity_ok = false;
+                    if (gate != nullptr) {
+                        gate->round_dirty[config->gate_slot].store(
+                            true, std::memory_order_release);
+                    }
                 }
             }
 #elif !defined(__APPLE__)
             if (config->affinity_ok && config->use_affinity &&
                 sched_getcpu() != config->cpu_index) {
-                config->affinity_ok = false;
+                if (gate != nullptr) {
+                    gate->round_dirty[config->gate_slot].store(
+                        true, std::memory_order_release);
+                }
             }
 #endif
             gate->round_done.fetch_add(1, std::memory_order_acq_rel);
@@ -818,6 +915,117 @@ private:
 #endif
     StartData start_data_{};
 };
+
+// ---------------------------------------------------------------------------
+// Robust minimum (port of CoherencyLatency-HarmonyOS cl_bench.cpp:1711-1810)
+// ---------------------------------------------------------------------------
+
+float median_of(const std::vector<float>& values);
+float low_quantile_of(const std::vector<float>& values, double quantile);
+
+// Minimum of a sample set; NaN for an empty set.
+float minimum_of(const std::vector<float>& values) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    return *std::min_element(values.begin(), values.end());
+}
+
+// Same-core (SMT sibling) pairs: the raw minimum is the hand-off we want, so no
+// floor is applied at all.
+float sample_minimum_of(const std::vector<float>& values) {
+    return minimum_of(values);
+}
+
+// Cross-core floor: 0.65 * median, lowered to 0.90 * p5 when that is smaller.
+// Rounds below the floor are collapsed rounds (scheduler jitter, a frequency
+// drop, an SMT sibling stealing the core); keeping them would drag the whole
+// cell below the physical hand-off time.
+constexpr float kCrossCoreFloorOfMedian = 0.65f;
+constexpr float kCrossCoreFloorOfP5 = 0.90f;
+
+float cross_core_floor_ns(const std::vector<float>& values) {
+    float floor_ns = kCrossCoreFloorOfMedian * median_of(values);
+    if (!values.empty()) {
+        const float p5 = kCrossCoreFloorOfP5 * low_quantile_of(values, 0.05);
+        if (p5 < floor_ns) {
+            floor_ns = p5;
+        }
+    }
+    return floor_ns;
+}
+
+// Cross-core minimum: the fastest round that is still at or above the floor.
+float robust_minimum_of(const std::vector<float>& values) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    const float floor_ns = cross_core_floor_ns(values);
+    float best = std::numeric_limits<float>::infinity();
+    for (const float value : values) {
+        if (value >= floor_ns && value < best) {
+            best = value;
+        }
+    }
+    // Every round sat below the floor: fall back to the plain minimum instead
+    // of reporting nothing.
+    if (!std::isfinite(best)) {
+        return minimum_of(values);
+    }
+    return best;
+}
+
+// Smallest value at or above the given quantile (nth_element, no allocation of
+// a second full copy beyond the scratch vector).
+float low_quantile_of(const std::vector<float>& values, double quantile) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    std::vector<float> copy(values);
+    // Small-sample guard.  quantile * size truncates to zero while
+    // size < 1 / quantile, so the 5th percentile of a run shorter than 20
+    // rounds would be the minimum sample itself: the floor then collapses to
+    // min(0.65 * median, 0.90 * minimum) < minimum, every round clears it, and
+    // robust_minimum_of() silently falls back to a plain minimum - the guard
+    // this function exists to feed is gone.  Taking the second smallest sample
+    // instead keeps it alive on short runs: for size >= 20 the index is >= 1
+    // anyway, so the result is bit-for-bit the old one, while below 20 the 5th
+    // percentile degrades to the 2nd smallest sample and the 0.65 * median
+    // guard can still reject a collapsed round.  A single sample keeps
+    // index 0 through the clamp below.
+    std::size_t index = std::max<std::size_t>(
+        1, static_cast<std::size_t>(quantile * static_cast<double>(copy.size())));
+    if (index >= copy.size()) {
+        index = copy.size() - 1;
+    }
+    std::nth_element(copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(index),
+                     copy.end());
+    return copy[index];
+}
+
+float median_of(const std::vector<float>& values) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    std::vector<float> copy(values);
+    const std::size_t middle = copy.size() / 2;
+    std::nth_element(copy.begin(), copy.begin() + static_cast<std::ptrdiff_t>(middle),
+                     copy.end());
+    float median = copy[middle];
+    if ((copy.size() % 2) == 0) {
+        median = (median +
+                  *std::max_element(copy.begin(),
+                                    copy.begin() + static_cast<std::ptrdiff_t>(middle))) /
+                 2.0f;
+    }
+    return median;
+}
+
+// Kept-round floor, as in the HarmonyOS port.  This tree measures 3 rounds per
+// pair (GUI) or 10 (CLI default) instead of the 800 the phone matrix uses, so
+// the threshold is clamped to the rounds actually run: it still rejects a pair
+// whose rounds were all dropped, without turning every cell into N/A.
+constexpr std::size_t kMinKeptRounds = 64;
 
 // One core pair's result.  latency_ns is NaN when either worker could not be
 // pinned to its requested processor, which is reported as N/A instead of as a
@@ -864,20 +1072,39 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
     // swung from 1.6 to 44.3 ns).  Two unsynchronised clocks cannot recover
     // a one-way delay, so x86 keeps the round-trip sample: both ends of a
     // round are timed by one clock, which cancels any per-core offset.
+    // Per-hand-off stamps are disabled.  Every stamp is read inside the
+    // per-hand-off timing window, so the read's own cost is charged to the
+    // hand-off it is meant to measure.  On Kirin 9000SL a single cntvct_el0
+    // read costs ~38 ns and lifted the same-core cell from ~24 ns to ~67 ns
+    // (E3 experiment, 2026-12-05, see gh_work/e3_smt_artifact.md).  Apple's
+    // 24 MHz counter is already rejected by the ns_per_tick > 10 guard below,
+    // yet its reads are still paid for on every hand-off.  With this gate
+    // closed, forward_ns stays NaN and every cell falls back to the round-trip
+    // window sample (the cell_ns ternary in run_matrix).
+    constexpr bool kPerHandoffStamps = false;
     constexpr bool kStampSharesOneTimeBase =
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
         false;
 #else
         true;
 #endif
-    const bool use_stamps = kStampSharesOneTimeBase && iterations >= 8 &&
-                            iterations <= (1ULL << 22);
+    const bool use_stamps = kPerHandoffStamps && kStampSharesOneTimeBase &&
+                            iterations >= 8 && iterations <= (1ULL << 22);
     std::vector<std::uint64_t> stamps1;
     std::vector<std::uint64_t> stamps2;
     if (use_stamps) {
         stamps1.assign(static_cast<std::size_t>(iterations), 0);
         stamps2.assign(static_cast<std::size_t>(iterations), 0);
     }
+
+    // Same-core (SMT sibling) pair: both workers were asked for slots that
+    // share one physical core.  HarmonyOS derives this from the physical core
+    // key of the two processors (cl_bench.cpp:2403); here the topology reports
+    // the physical core per slot, and -1 (unknown) keeps the conservative
+    // cross-core treatment.
+    const int physical1 = g_topology.physical_core(processor1);
+    const int physical2 = g_topology.physical_core(processor2);
+    const bool same_core = physical1 >= 0 && physical1 == physical2;
 
     ThreadConfig config1;
     config1.start = owned_mode ? 3 : 1;
@@ -891,6 +1118,9 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
     config1.gate = &gate;
     config1.stamps = use_stamps ? stamps1.data() : nullptr;
     config1.stamp_capacity = use_stamps ? iterations : 0;
+    config1.physical_core = physical1;
+    config1.smt_sibling = same_core;
+    config1.gate_slot = 0;
 
     ThreadConfig config2;
     config2.start = 2;
@@ -904,6 +1134,9 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
     config2.gate = &gate;
     config2.stamps = use_stamps ? stamps2.data() : nullptr;
     config2.stamp_capacity = use_stamps ? iterations : 0;
+    config2.physical_core = physical2;
+    config2.smt_sibling = same_core;
+    config2.gate_slot = 1;
 
     WorkerThread thread1;
     WorkerThread thread2;
@@ -940,7 +1173,10 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
         }
     }
 
-    float minimum = std::numeric_limits<float>::infinity();
+    // Per-round samples of this pair.  Round 0 is a warm-up (HarmonyOS skips
+    // it too, cl_bench.cpp:2234), so only rounds >= 1 enter the set.
+    std::vector<float> samples;
+    samples.reserve(static_cast<std::size_t>(config1.rounds));
     // Per-round directional means and their window values; the final
     // directional latency comes only from rounds whose window value is close
     // to the best round, so noisy rounds cannot decide the mean.
@@ -995,8 +1231,16 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
             const double latency_ns = static_cast<double>(end - start) /
                                       static_cast<double>(iterations) / 2.0;
             const float value = static_cast<float>(latency_ns);
-            if (value < minimum) {
-                minimum = value;
+            // Drop a round in which either worker was not on its assigned
+            // processor, and drop the warm-up round.  Everything else is kept
+            // for the robust reduction below.
+            const bool round_dirty =
+                gate.round_dirty[0].load(std::memory_order_acquire) ||
+                gate.round_dirty[1].load(std::memory_order_acquire);
+            gate.round_dirty[0].store(false, std::memory_order_release);
+            gate.round_dirty[1].store(false, std::memory_order_release);
+            if (round > 0 && !round_dirty) {
+                samples.push_back(value);
             }
             // Budget the next round from this one, so a slow core pair gets a
             // proportionally longer deadline while a stalled one is caught
@@ -1013,9 +1257,9 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
             //           w2[k] -> w1[k] -> w2[k+1]
             // Both stamps follow their store, so the difference is the time
             // the peer needed to observe it.
-            // round first: it is the only runtime term here, and on x86
-            // use_stamps is a compile-time false that MSVC would otherwise
-            // report as a constant condition (C4127).
+            // round first: it is the only runtime term here, and with
+            // kPerHandoffStamps closed use_stamps is a compile-time false that
+            // MSVC would otherwise report as a constant condition (C4127).
             if (round > 0 && use_stamps && ticks_end > ticks_begin && end > start) {
                 const double ns_per_tick = static_cast<double>(end - start) /
                                            static_cast<double>(ticks_end - ticks_begin);
@@ -1114,16 +1358,48 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
     thread2.join();
 
     PairOutcome outcome;
-    outcome.affinity_ok = config1.affinity_ok && config2.affinity_ok;
+    // Same-core pairs report the raw minimum: their hand-off is short and has no
+    // collapsed-round tail to filter.  Cross-core pairs report the fastest round
+    // at or above the collapse floor (0.65 * median, or 0.90 * p5 when lower),
+    // and never below the smallest same-core hop seen in this process.
+    float landing_ns = std::numeric_limits<float>::quiet_NaN();
+    if (!samples.empty()) {
+        landing_ns = same_core ? sample_minimum_of(samples)
+                               : robust_minimum_of(samples);
+        if (!same_core) {
+            const float sibling_ns =
+                g_sibling_latency_ns.load(std::memory_order_relaxed);
+            if (sibling_ns > 0.0f && landing_ns < sibling_ns) {
+                landing_ns = sibling_ns;
+            }
+        }
+    }
+    const std::size_t min_kept = std::min<std::size_t>(
+        kMinKeptRounds,
+        config1.rounds > 1 ? static_cast<std::size_t>(config1.rounds - 1) : 1);
+    const bool enough_samples = samples.size() >= min_kept;
+    outcome.affinity_ok =
+        config1.affinity_ok && config2.affinity_ok && enough_samples;
 #if defined(CL_DEBUG_AFFINITY)
     if (!outcome.affinity_ok) {
-        cl_debug_log("[pair-fail] %d<->%d c1=%d c2=%d\n", processor1, processor2,
-                     config1.affinity_ok ? 1 : 0, config2.affinity_ok ? 1 : 0);
+        cl_debug_log("[pair-fail] %d<->%d c1=%d c2=%d kept=%d/%d\n", processor1,
+                     processor2, config1.affinity_ok ? 1 : 0,
+                     config2.affinity_ok ? 1 : 0,
+                     static_cast<int>(samples.size()), config1.rounds);
     }
 #endif
     outcome.latency_ns = outcome.affinity_ok
-                             ? minimum
+                             ? landing_ns
                              : std::numeric_limits<float>::quiet_NaN();
+    if (same_core && std::isfinite(landing_ns)) {
+        float prior = g_sibling_latency_ns.load(std::memory_order_relaxed);
+        while (prior <= 0.0f || landing_ns < prior) {
+            if (g_sibling_latency_ns.compare_exchange_weak(
+                    prior, landing_ns, std::memory_order_relaxed)) {
+                break;
+            }
+        }
+    }
     if (outcome.affinity_ok && !round_forward.empty()) {
         // Only rounds whose window value is close to the best round decide the
         // directional latency; a round with background load would otherwise

@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.ddyibb.coherencylatency",
     "vendor": "ddyibb",
-    "versionCode": 1000305,
-    "versionName": "1.0.1209",
+    "versionCode": 1000306,
+    "versionName": "1.1.1216",
     "icon": "$media:layered_image",
     "label": "$string:app_name"
   }

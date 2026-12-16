@@ -64,6 +64,10 @@ void fill_arch_and_affinity(ClCpuInfo* info) {
     std::snprintf(info->arch, sizeof(info->arch), "%s", "x86 (32-bit)");
 #endif
 
+    // hard_pinning is 1 only where the OS lets us place a thread on a specific
+    // CPU *and* read the current CPU back for the per-round re-check.  macOS
+    // only accepts QoS / affinity-tag hints, so it reports 0 and its cells are
+    // labelled best-effort rather than verified.
 #if defined(__APPLE__)
     std::snprintf(info->affinity, sizeof(info->affinity), "%s",
                   "best effort QoS only (macOS has no hard CPU pinning)");
@@ -79,6 +83,10 @@ void fill_arch_and_affinity(ClCpuInfo* info) {
 #endif
 }
 
+// slot_core[s] is the physical-core id of logical slot s, or -1 when the OS
+// does not expose the mapping.  The engine uses it to classify a thread pair as
+// same-core (SMT siblings, raw minimum) or cross-core (collapse floor); -1 only
+// loses the same-core shortcut, it never changes the reported value.
 void fill_slot_cores(ClCpuInfo* info) {
     for (int slot = 0; slot < CL_MAX_SLOTS; ++slot) {
         info->slot_core[slot] = -1;

@@ -6,6 +6,7 @@
 // reports every finished core pair to a Java callback, so the activity can
 // update its matrix while the measurement is still running.
 
+#include <android/log.h>
 #include <jni.h>
 #include <sched.h>
 #include <sys/system_properties.h>
@@ -74,6 +75,12 @@ struct ThreadConfig {
     // worker could not be pinned, so its pair is reported as N/A instead of
     // pretending the number belongs to the requested CPU pair.
     bool affinity_ok = false;
+    // First round in which the in-run placement re-check failed, and the CPU
+    // the scheduler had actually placed the worker on at that moment.  -1
+    // while the worker keeps its requested placement; used for the explicit
+    // placement-loss log, the measurement itself still degrades to N/A.
+    int pin_fail_round = -1;
+    int pin_fail_cpu = -1;
     // Directional sampling: each successful store records the cycle stamp that
     // follows it.  The stamps are paired with the peer worker's stamps after
     // the round to obtain per-hand-off latencies (see run_pair).
@@ -318,11 +325,22 @@ private:
             }
             // Re-check after every round: a vendor scheduler or cpuset change
             // can silently move the thread even when the initial pin worked.
+            // The first in-run re-check failure is recorded so the pair
+            // reports the broken placement explicitly instead of failing
+            // silently.
             if (config->affinity_ok && sched_getcpu() != config->cpu_index) {
+                if (config->pin_fail_round < 0) {
+                    config->pin_fail_round = round;
+                    config->pin_fail_cpu = sched_getcpu();
+                }
                 config->affinity_ok = false;
             }
             data->function(config);
             if (config->affinity_ok && sched_getcpu() != config->cpu_index) {
+                if (config->pin_fail_round < 0) {
+                    config->pin_fail_round = round;
+                    config->pin_fail_cpu = sched_getcpu();
+                }
                 config->affinity_ok = false;
             }
             // The sample ends where the work ends, not where the main thread
@@ -385,6 +403,135 @@ PairOutcome failed_pair() {
     return outcome;
 }
 
+// Round-sample estimators ported from the fixed HarmonyOS implementation
+// (entry/src/main/cpp/cl_bench.cpp): every disturbance can only lengthen a
+// round, so the minimum over short rounds estimates the undisturbed hand-off,
+// but a same-core pair and a cross-core pair fail in opposite directions and
+// need different guards around that minimum.
+
+float median_of(const std::vector<float>& values);
+float low_quantile_of(const std::vector<float>& values, double quantile);
+
+float minimum_of(std::vector<float>& values) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    return *std::min_element(values.begin(), values.end());
+}
+
+// Both helpers below report the fastest round of a sample set, which is the
+// estimate of the undisturbed hand-off: every disturbance on this platform - a
+// preemption, a migration, a frequency dip - can only lengthen a window.  They
+// differ in the guard around that minimum, because a same-core pair and a
+// cross-core pair fail in opposite directions.
+//
+// Same-core (SMT sibling) pair: the quiet value *is* the hand-off through the
+// shared L1D, so a guard below it is meaningless - the true value is the
+// smallest legal sample and pollution can only move it up.  If most rounds of
+// such a pair land on other cores, the median is lifted to 143 ns while the
+// rounds that did land on the sibling sit at 28.6 ns, and any cut below the
+// median decapitates exactly the value being measured.  This path therefore
+// takes the plain minimum.
+float sample_minimum_of(std::vector<float>& values) {
+    return minimum_of(values);
+}
+// Cross-core pair: no branch, but the placement monitor can miss the instant a
+// worker shares a physical core with its partner.  The line is then handed over
+// through L1 instead of L2 and the round reports a same-core latency, roughly a
+// third of the true value - not noise, but a different measurement, and one of
+// them drags a whole cell (a cross-cluster pair printed 26.6 ns while all of its
+// other rounds sat at 86-110 ns).  Such a round must fall below a good part of
+// the cell's own median, so rounds under this fraction of the median are
+// discarded: 0.5 was loose enough to keep a 62.5 ns round in a cell whose
+// median was 107.8 ns, 0.65 removes it and is still far below the 0.72-0.76
+// that legitimate rounds of a disturbed cell reach.
+constexpr float kCrossCoreFloorOfMedian = 0.65f;
+// A sample sits 10% under the 5th percentile only if it belongs to a different
+// population - the same-core cluster - and not to the fast end of this one.
+// A cell whose rounds are all legitimate therefore keeps its fastest round: on
+// the two devices the 5th percentile guard left every cell untouched, while the
+// median guard alone would have raised two legitimately fast cells by 3-7%.
+constexpr float kCrossCoreFloorOfP5 = 0.90f;
+// Floor of a cross-core cell: the tighter of the two guards.  The median guard
+// carries the rule, the 5th percentile guard only limits it when the cell
+// itself is bimodal, so a clean cell never loses a round to the floor.
+float cross_core_floor_ns(std::vector<float>& values) {
+    float floor_ns = kCrossCoreFloorOfMedian * median_of(values);
+    if (!values.empty()) {
+        const float p5_floor_ns = kCrossCoreFloorOfP5 * low_quantile_of(values, 0.05);
+        if (p5_floor_ns < floor_ns) {
+            floor_ns = p5_floor_ns;
+        }
+    }
+    return floor_ns;
+}
+// Cross-core minimum: the minimum over the rounds that clear the floor.
+float robust_minimum_of(std::vector<float>& values) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    const float floor_ns = cross_core_floor_ns(values);
+    float best = std::numeric_limits<float>::infinity();
+    for (const float value : values) {
+        if (value >= floor_ns && value < best) {
+            best = value;
+        }
+    }
+    if (!std::isfinite(best)) {
+        return *std::min_element(values.begin(), values.end());
+    }
+    return best;
+}
+
+// Low quantile of the round samples.  The minimum is the unbiased estimator
+// for additive noise, but with hundreds of short rounds it is a single lucky
+// round: one round that happened to start while the cache line was still
+// exclusive can report 20% below the plateau and drag the whole cell with it.
+// The 5th percentile sits on the plateau (the samples pile up just above the
+// true value) yet still ignores the disturbed tail, so it keeps the accuracy
+// of the minimum and loses its run-to-run lottery.
+float low_quantile_of(const std::vector<float>& values, double quantile) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    std::vector<float> copy = values;
+    // Small-sample guard.  quantile * size truncates to zero while
+    // size < 1 / quantile, so the 5th percentile of a run shorter than 20
+    // rounds would be the minimum sample itself: the floor then collapses to
+    // min(0.65 * median, 0.90 * minimum) < minimum, every round clears it, and
+    // robust_minimum_of() silently falls back to a plain minimum - the guard
+    // this function exists to feed is gone.  Taking the second smallest sample
+    // instead keeps it alive on short runs: for size >= 20 the index is >= 1
+    // anyway, so the result is bit-for-bit the old one, while below 20 the 5th
+    // percentile degrades to the 2nd smallest sample and the 0.65 * median
+    // guard can still reject a collapsed round.  A single sample keeps
+    // index 0 through the clamp below.
+    std::size_t index = std::max<std::size_t>(
+        1, static_cast<std::size_t>(quantile * copy.size()));
+    if (index >= copy.size()) {
+        index = copy.size() - 1;
+    }
+    std::nth_element(copy.begin(), copy.begin() + index, copy.end());
+    return copy[index];
+}
+
+float median_of(const std::vector<float>& values) {
+    if (values.empty()) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+    std::vector<float> copy = values;
+    const std::size_t middle = copy.size() / 2;
+    std::nth_element(copy.begin(), copy.begin() + middle, copy.end());
+    float median = copy[middle];
+    if ((copy.size() & 1U) == 0U) {
+        const float lower =
+            *std::max_element(copy.begin(), copy.begin() + middle);
+        median = (median + lower) / 2.0f;
+    }
+    return median;
+}
+
+
 // Sleeps on the gate until the predicate is true.  The wait is sliced so a
 // Stop request from the UI is still noticed while the main thread sleeps; the
 // slice is short enough to be invisible to the user and long enough that the
@@ -424,9 +571,11 @@ bool wait_for_condition(StartGate& gate, std::chrono::milliseconds timeout,
 
 // Runs one core pair and returns both its fastest sample and whether both
 // workers really stayed on the requested CPUs.  A failed pin is not an abort:
-// the pair is still measured, but its result is reported as N/A.
+// the pair is still measured, but its result is reported as N/A.  A pair on
+// one physical core takes the plain minimum over the round samples; every
+// other pair takes the floor-guarded minimum instead.
 PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
-                     std::uint64_t runs, bool owned_mode) {
+                     std::uint64_t runs, bool owned_mode, bool same_physical) {
     AtomicCell target1(owned_mode ? 1u : 0u);
     AtomicCell target2(0);
 
@@ -465,14 +614,27 @@ PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
     // directions of every pair summed to a constant 47 ns).  Two
     // unsynchronised clocks cannot recover a one-way delay, so x86 keeps the
     // round-trip sample, whose two ends are timed by one clock.
+    // The per-hand-off stamps are read inside the timed window: the worker
+    // reads CNTVCT_EL0 immediately after its successful store, i.e. between
+    // 'start' and 'end' of the round.  That read is instrument overhead paid
+    // on every hand-off (38-42 ns on a Kirin 9000SL class SoC, more than the
+    // ~24 ns same-core hand-off it is meant to measure) and it happens
+    // 2 * iterations times per sample -- 2,000,000 reads at the default
+    // iteration count.  On real ARM devices the directional values it feeds
+    // are discarded anyway: the ns_per_tick guard below rejects a 19.2/24/25
+    // MHz arch timer, so every round is thrown away and the cell keeps the
+    // window latency.  HarmonyOS 1.0 switched the same stamps off for the same
+    // reason.  With them off round_window stays empty, forward/backward keep
+    // their NaN and the callers fall back to latency_ns -- no cell becomes N/A.
+    constexpr bool kPerHandoffStamps = false;
     constexpr bool kStampSharesOneTimeBase =
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
         false;
 #else
         true;
 #endif
-    const bool use_stamps = kStampSharesOneTimeBase && iterations >= 8 &&
-                            iterations <= (1ULL << 22);
+    const bool use_stamps = kPerHandoffStamps && kStampSharesOneTimeBase &&
+                            iterations >= 8 && iterations <= (1ULL << 22);
     std::vector<std::uint64_t> stamps1;
     std::vector<std::uint64_t> stamps2;
     if (use_stamps) {
@@ -518,10 +680,24 @@ PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
             gate.cv.notify_all();
             thread1.join();
             thread2.join();
+            // The broken placement is reported explicitly: a silent N/A could
+            // be mistaken for a skipped cell, while this state means the
+            // requested pair cannot be measured on this device at all.
+            __android_log_print(ANDROID_LOG_WARN, "clbench",
+                                "pair %d->%d: worker could not be pinned to "
+                                "CPU %d before the first round",
+                                processor1, processor2,
+                                !config1.affinity_ok ? config1.cpu_index
+                                                     : config2.cpu_index);
             return failed_pair();
         }
 
-        float minimum = std::numeric_limits<float>::infinity();
+        // One sample per round; the estimator over these samples (plain
+        // minimum for a same-physical-core pair, floor-guarded minimum for a
+        // cross-core pair) replaces the old running minimum, which a collapsed
+        // round could drag below the true latency.
+        std::vector<float> samples;
+        samples.reserve(static_cast<std::size_t>(config1.rounds));
         // Per-round directional means and their window values; the final
         // directional latency comes only from rounds whose window value is
         // close to the best round, so noisy rounds cannot decide the mean.
@@ -603,9 +779,7 @@ PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
             const double latency_ns = static_cast<double>(end - begin) /
                                       static_cast<double>(iterations) / 2.0;
             const float value = static_cast<float>(latency_ns);
-            if (value < minimum) {
-                minimum = value;
-            }
+            samples.push_back(value);
             // Directional samples.  The hand-off chain is fixed per mode, so
             // the k-th store of one worker is paired with the store of the
             // other worker it caused:
@@ -688,9 +862,35 @@ PairOutcome run_pair(int processor1, int processor2, std::uint64_t iterations,
         thread1.join();
         thread2.join();
         PairOutcome outcome;
-        outcome.latency_ns = minimum;
+        // Estimator of the pair: the plain minimum over the round samples for
+        // a same-physical-core pair (pollution can only lengthen a round, so
+        // the smallest legal sample is the true hand-off), and the
+        // floor-guarded minimum for a cross-core pair (a round that silently
+        // shared a core reports a same-core latency a third of the true value
+        // and must be discarded).  Pairs with unknown topology take the
+        // guarded path.
+        const float landing =
+            same_physical ? sample_minimum_of(samples)
+                          : robust_minimum_of(samples);
+        outcome.latency_ns = landing;
         outcome.affinity_ok = config1.affinity_ok && config2.affinity_ok;
         outcome.aborted = false;
+        // A placement loss detected by the in-run re-check is reported
+        // explicitly; the cell itself still degrades to N/A.
+        if (!outcome.affinity_ok && config1.pin_fail_round >= 0) {
+            __android_log_print(ANDROID_LOG_WARN, "clbench",
+                                "pair %d->%d: worker left CPU %d in round %d "
+                                "(scheduler placed it on CPU %d)",
+                                processor1, processor2, config1.cpu_index,
+                                config1.pin_fail_round, config1.pin_fail_cpu);
+        }
+        if (!outcome.affinity_ok && config2.pin_fail_round >= 0) {
+            __android_log_print(ANDROID_LOG_WARN, "clbench",
+                                "pair %d->%d: worker left CPU %d in round %d "
+                                "(scheduler placed it on CPU %d)",
+                                processor1, processor2, config2.cpu_index,
+                                config2.pin_fail_round, config2.pin_fail_cpu);
+        }
         if (!round_forward.empty()) {
             // Only rounds whose window value is close to the best round decide
             // the directional latency; a round with background load would
@@ -816,23 +1016,31 @@ int read_topology_int(const std::string& path) {
     return static_cast<int>(value);
 }
 
+// Physical-core key of one logical CPU: package * 100000 + core_id from
+// sysfs, or -1 when the kernel does not expose the topology (never guessed).
+int physical_core_key(int cpu) {
+    const std::string base =
+        "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/";
+    const int package = read_topology_int(base + "topology/physical_package_id");
+    const int core = read_topology_int(base + "topology/core_id");
+    if (package < 0 || core < 0) {
+        return -1;
+    }
+    return package * 100000 + core;
+}
+
 // Informational only: the matrix still uses logical slots.  Returns 0 when the
 // kernel does not expose the topology, never a guessed number.
 int physical_core_count(int logical) {
-    std::vector<long long> keys;
+    std::vector<int> keys;
     keys.reserve(static_cast<std::size_t>(logical));
     for (int cpu = 0; cpu < logical; ++cpu) {
-        const std::string base =
-            "/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/";
-        const int package = read_topology_int(base + "topology/physical_package_id");
-        const int core = read_topology_int(base + "topology/core_id");
-        if (package < 0 || core < 0) {
+        const int key = physical_core_key(cpu);
+        if (key < 0) {
             continue;
         }
-        const long long key =
-            static_cast<long long>(package) * 100000LL + core;
         bool duplicate = false;
-        for (const long long previous : keys) {
+        for (const int previous : keys) {
             if (previous == key) {
                 duplicate = true;
                 break;
@@ -1038,6 +1246,16 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
     const int pass_total = total_pairs * 2;
     int pass_pass = 0;
 
+    // Physical-core key per logical CPU (-1 when the kernel does not expose
+    // the topology).  A pair whose two CPUs share a key takes the
+    // plain-minimum estimator; every other pair, including one with unknown
+    // topology, takes the guarded path.
+    std::vector<int> physical_keys;
+    physical_keys.reserve(static_cast<std::size_t>(n));
+    for (int cpu = 0; cpu < n; ++cpu) {
+        physical_keys.push_back(physical_core_key(cpu));
+    }
+
     try {
         for (int pass = 0; pass < 2 && !aborted; ++pass) {
         for (int row = 0; row < n && !aborted; ++row) {
@@ -1049,11 +1267,15 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
                     aborted = true;
                     break;
                 }
+                const bool same_physical =
+                    physical_keys[static_cast<std::size_t>(row)] >= 0 &&
+                    physical_keys[static_cast<std::size_t>(row)] ==
+                        physical_keys[static_cast<std::size_t>(column)];
                 PairOutcome pair =
                     run_pair(row, column,
                              static_cast<std::uint64_t>(iterations),
                              static_cast<std::uint64_t>(runs),
-                             owned_mode == JNI_TRUE);
+                             owned_mode == JNI_TRUE, same_physical);
                 if (pair.aborted) {
                     aborted = true;
                     break;
@@ -1065,7 +1287,7 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
                     pair = run_pair(row, column,
                                     static_cast<std::uint64_t>(iterations),
                                     static_cast<std::uint64_t>(runs),
-                                    owned_mode == JNI_TRUE);
+                                    owned_mode == JNI_TRUE, same_physical);
                     if (pair.aborted) {
                         aborted = true;
                         break;

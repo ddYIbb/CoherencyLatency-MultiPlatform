@@ -1256,7 +1256,7 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
     _subtitleLabel = [self makeLabel:@"缓存一致性延迟测试 · macOS 桌面版"
                                 font:CLUIFont(kSubtitleFontSize)
                               colour:CLSecondaryColour()];
-    _versionLabel = [self makeLabel:@"1.0" font:CLDigitFont(kVersionFontSize)
+    _versionLabel = [self makeLabel:@"1.1.1216" font:CLDigitFont(kVersionFontSize)
                              colour:CLTertiaryColour()];
     _versionLabel.alignment = NSTextAlignmentRight;
 
@@ -1425,7 +1425,7 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
     // Only shown when the engine reports SMT siblings; on macOS slot_core is
     // always -1 (fill_slot_cores is Windows-only), so this stays hidden.
     _footnoteLabel.stringValue =
-        @"带 * 的线程互为同核超线程；这些格子通常约 30 ns";
+        @"带 * 的线程互为同核超线程；这些格子通常约 25 ns（22–28 ns）";
     _footnoteLabel.font = CLUIFont(kFootnoteFontSize);
     _footnoteLabel.textColor = CLTertiaryColour();
     _footnoteLabel.bezeled = NO;
@@ -1474,7 +1474,7 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
     }
     {
         NSString* tail = _model.hasSmt
-                             ? @"；同核两个线程之间的延迟通常约 30 ns"
+                             ? @"；同核两个线程之间的延迟通常约 25 ns（22–28 ns）"
                              : @"；跨核线程延迟通常在 30–120 ns";
         [rows addObject:[NSString stringWithFormat:@"测量对象：%@ 共 %d 个逻辑线程%@",
                                                    CLThreadSpanLabel(_model.n), _model.n,

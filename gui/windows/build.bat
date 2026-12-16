@@ -32,9 +32,13 @@ if errorlevel 1 (
     exit /b 3
 )
 
-set "VSDEV=C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\VsDevCmd.bat"
+rem Locate VsDevCmd.bat: prefer explicit overrides, then common install roots.
+set "VSDEV=%CL_VSDEV_CMD%"
+if not defined VSDEV set "VSDEV=C:\Program Files\Microsoft Visual Studio\18\Community\Common7\Tools\VsDevCmd.bat"
+if not exist "%VSDEV%" set "VSDEV=D:\VS2022BT\Common7\Tools\VsDevCmd.bat"
+if not exist "%VSDEV%" set "VSDEV=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\VsDevCmd.bat"
 if not exist "%VSDEV%" (
-    echo [build] VsDevCmd.bat not found at "%VSDEV%"
+    echo [build] VsDevCmd.bat not found - looked in CL_VSDEV_CMD, VS18 default, D:\VS2022BT, 2022 BuildTools
     exit /b 4
 )
 

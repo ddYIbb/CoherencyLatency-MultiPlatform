@@ -1,4 +1,4 @@
-// CoherencyLatency 1.2.0 - Windows desktop GUI geometry (GUI_SPEC.md v3, section 1).
+// CoherencyLatency - Windows desktop GUI geometry (GUI_SPEC.md v3, section 1).
 //
 // Pure arithmetic on the content rectangle, in device-independent points
 // (1 pt == 1 logical pixel at 96 dpi).  main.cpp measures text with GDI, converts

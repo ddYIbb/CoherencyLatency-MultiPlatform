@@ -2,39 +2,42 @@
 
 [English](README_EN.md) | 中文
 
-[MicroBenchX v1.0.5](https://github.com/CXWorld/MicroBenchX) 中 `CoherencyLatency` 缓存一致性延迟测试的多平台移植合集，四个平台统一版本号 1.0.1209：
+[MicroBenchX v1.0.5](https://github.com/CXWorld/MicroBenchX) 中 `CoherencyLatency` 缓存一致性延迟测试的多平台移植合集，四个平台统一版本号 1.1.1216：
 
 - **macOS** — macOS 10.7 Lion 或更高版本（Intel 与 Apple Silicon 通用二进制），命令行版与 AppKit 图形界面版
 - **Windows** — Windows Vista SP2 / 7 / 8 / 8.1 / 10 / 11（x86 / x64 / ARM64），命令行版与 Win32 图形界面版
 - **Android** — Android 4.1（API 16）或更高版本（命令行版四个 ABI；图形界面版为四 ABI 合一的通用 APK）
-- **鸿蒙** — 鸿蒙 5.0.0（API 12）或更高版本（arm64-v8a 真机 / x86_64 模拟器），正式版请到华为应用市场安装；源码见本仓库 harmonyos/ 目录
+- **鸿蒙** — HarmonyOS 5.0.0（API 12）或更高版本（arm64-v8a 真机 / x86_64 模拟器）；已覆盖手机、折叠、阔折叠、三折叠、平板、2in1、折叠 PC、电视、车机、圆表、儿童表（11 个实例 / 7 类镜像），只通过华为应用市场分发，不提供任何文件下载（不含 zip / HAP）
 
-每个平台保留独立的线程、亲和性、计时和打包实现，但测量语义、矩阵含义、CSV 格式与统计口径完全一致。Releases 只归档构建产物，不作为跨平台能力的证明；鸿蒙版请到华为应用市场安装 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency；源码见本仓库 harmonyos/ 目录，自行构建后按包内《自行签名说明》签名。
+每个平台保留独立的线程、亲和性、计时和打包实现，但测量语义、矩阵含义、CSV 格式与统计口径完全一致。Releases 只归档 Windows / macOS / Android 构建产物，不作为跨平台能力的证明；Release 资产中没有鸿蒙文件。鸿蒙版只通过华为应用市场分发 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency ，不提供任何 zip / HAP 下载，源码见仓库 harmonyos/ 目录，自行构建的 HAP 按该目录 README.md 签名。
 
 移植过程中总结的跨平台经验（真实落点校验、动态拓扑与无白名单、结果驱动 UI、失败如实标注）见 [移植经验与跨平台落点](docs/移植经验.md)。
 
-## 当前版本：1.0.1209（Release 标签 v1.0.0）
+## 当前版本：1.1.1216（Release 标签 v1.1.1216）
 
-最新正式版：[Release 标签 v1.0.0](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0)，版本号 1.0.1209。四个平台的命令行版、图形界面版与鸿蒙版共用版本号 1.0.1209，程序内 `--version` 与「关于」框显示的都是 `1.0.1209`。
+最新正式版：[Release 标签 v1.1.1216](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.1.1216)，版本号 1.1.1216。四个平台的命令行版、图形界面版与鸿蒙版共用版本号 1.1.1216，程序内 `--version` 与「关于」框显示的都是 `1.1.1216`。
 
-**1.0.1209 的新增内容**：诊断模式（逐对耗时、丢弃原因、CPU 频率读数，可导出诊断报告）；结果保存改为「另存一份」系统文件选择器，不再写应用私有目录；修复浅色/深色切换不即时生效、沉浸式状态栏与底部安全区；图标改为分层自适应图标；修复多 SoC 上大量 `N/A` 与耗时过长（逐 slot 时钟门、绑核软接受、per-direction 预算、recovery 兜底）。
+**1.1.1216 的新增内容（以鸿蒙版为主，Windows / macOS / Android 仅同步版本号）**：
 
-**1.0 的机制变化是结果稳定性**：整个矩阵现在会自动完整跑两遍，每个格子取两遍中较小的读数（峰值基准语义不变，仍然是「最快的一次传递」，不是平均）。
+- **修复原生 abort 卡死。** 停止时若恰好落在「一个测量线程已收工、另一个仍在测量窗口内」的交接窗口，旧版会永久阻塞在 `pthread_join`，界面停在「正在停止…」。1.1.1216 给原生交接单元加了 abort 出口，并为窗口等待、绑核重试与诊断重复采样三处循环补上 abort 门控；修后多次停止复验全部收敛、0 卡死。手表运行期「停止」按钮曾被自动滚动顶出视口，也已改为整行可见。
+- **多形态适配。** 同一份 HAP 在 11 个实例 / 7 类镜像上完成实测：手机、折叠（Mate X8）、阔折叠（Pura X Max）、三折叠、平板、2in1、折叠 PC、电视、车机、圆表、儿童表。圆表按屏宽弦长定宽的整屏透镜式布局、儿童表正方形矩阵格、手机手势导航条（`TYPE_NAVIGATION_INDICATOR`）避让、车机系统栏与 Dock 避让、电视 / 车机遥控器焦点链与弹层滚动、2in1 自由窗口不锁方向等。
+- **结果量化到 0.25 ns。** 最终延迟只可能长成 `50` / `50.25` / `50.5` / `50.75` 四种形态（原生一处量化，同时作用于矩阵、CSV 与诊断报告的最终值）；界面再四舍五入到 1 位小数，整数不带 `.0`（`50` / `50.3` / `50.5` / `50.8`）。原始样本、重复性统计与单向原始值保持原样，不做量化。
+- **「测一轮」对齐。** 鸿蒙版每个有序线程对只测 1 遍（4 线程一轮 12 次，完成与中止计数都是 12/12）；双向各保留一次独立测量，不取平均、不镜像；内层「3 轮 · Bounce」不变。
+- **诊断模式进度口径。** 界面进度按有序线程对计数（N×(N−1)，完成显示 N/N）；诊断模式开启时原生会为每个方向额外做重复采样，日志里每个方向的 `PAIRLAND` 记录约 3 条，二者不是同一计数单位。最终包复验中 UI 进度与方向计数一致，未复现旧版记录的「偏低」。
+- **版本号统一。** 四平台统一为 1.1.1216；Android versionCode 10、鸿蒙源码工程 versionCode 1000306。
 
-| 指标（32 线程 992 格，多次重复） | 单遍（0.4 Beta） | 双遍取小（1.0.1209） |
+**Windows / macOS / Android 沿用「整矩阵双遍、逐格取小」**（上一版引入，1.1.1216 行为不变）：整个矩阵完整跑两遍，逐格取两遍中较小的读数，统计量仍是「最快的一次传递」，不是平均值。鸿蒙版 1.1.1216 起改为每个有序线程对 1 遍（见上），不再做双遍取小。
+
+| 指标（32 线程 992 格，多次重复；Windows / macOS / Android） | 单遍（0.4 Beta） | 双遍逐格取小 |
 |---|---|---|
 | 逐格相对离散度中位数 | 约 7.0% | 约 3.9%（降 44%） |
 | 离散度 > 20% 的格子占比 | 17.1% | 9.4% |
 | 最差格离散度 | 938% | 139% |
 | 全矩阵耗时（1,000,000 次 × 3 轮） | 约 6.6 分钟 | 约 13.2 分钟 |
 
-代价与副作用如实说明：
+以上双遍数据只适用于仍采用双遍的 Windows / macOS / Android 版，不适用于已改回单遍的鸿蒙版。双遍的代价：Windows / macOS / Android 图形界面版与 Android APK 固定 1,000,000 次 × 3 轮，全矩阵约 13 分钟；停止按钮任何时候都能中断，已测格子保留。取小会让数值整体略降（中位数约 −1.9%、均值约 −4.9%），与 0.4 Beta 及更早的数据不完全可比。跳变来自整机状态漂移（频率、簇空闲状态），只有相隔数分钟的两次独立完整测量才会采到不同状态，所以第二遍必须是完整的独立遍历。
 
-- 耗时约 2 倍。图形界面版、Android APK 与鸿蒙版固定 1,000,000 次 × 3 轮，因此整套矩阵约 13 分钟；停止按钮任何时候都能中断，已测格子保留。
-- 取小会让数值整体略降（中位数约 −1.9%、均值约 −4.9%），与 0.4 Beta 及更早的数据不完全可比；做纵向对比时请以同一版本、同一参数为准。
-- 跳变的根因是整机状态漂移（频率、簇空闲状态），同一进程内相邻轮只隔毫秒级，等于同一份样本；只有相隔数分钟的两次独立完整测量才会采到不同状态，所以第二遍必须是完整的独立遍历，而不是在同一进程里简单加轮数。
-
-其它现状（0.4 Beta 已完成、1.0.1209 继续有效）：Windows 图形界面 32 线程矩阵不再随机出现 `N/A`；ARM 平台加入计时分辨率护栏（本地定时器每跳 > 10 ns 时跳过方向聚合，只保留窗口实测值）；x86/x86_64 不做方向拆分、单元格取往返时间的一半（上下三角为同一个量，差异仅来自独立测量噪声）；Android 矩阵改为与其它平台一致的单元格背景热力填充；Windows / macOS 矩阵格子过小时自动隐藏行 / 列线程号；鸿蒙已完成 11 类设备形态实测并支持遥控器方向键操作；Android 图形界面对无法绑定的核心对给出明确原因说明。
+其它现状（1.1.1216 继续有效）：Windows 图形界面 32 线程矩阵不再随机出现 `N/A`；ARM 平台加入计时分辨率护栏（本地定时器每跳 > 10 ns 时跳过方向聚合，只保留窗口实测值）；x86/x86_64 不做方向拆分、单元格取往返时间的一半（上下三角为同一个量，差异仅来自独立测量噪声）；Android 矩阵改为与其它平台一致的单元格背景热力填充；Windows / macOS 矩阵格子过小时自动隐藏行 / 列线程号；鸿蒙已完成 11 个实例 / 7 类镜像的设备形态实测并支持遥控器方向键操作；Android 图形界面对无法绑定的核心对给出明确原因说明。
 
 ## 系统兼容性
 
@@ -42,13 +45,13 @@
 
 | 平台 | 成品 | 最低系统 | 支持的 CPU / 指令集 |
 |---|---|---|---|
-| macOS | `CoherencyLatency-macOS-v1.0.1209.zip` | Intel Mac：macOS 10.7 Lion（2011）；Apple Silicon Mac：macOS 11.0 Big Sur（2020） | 同一个 Universal 2 可执行文件，同时包含 x86_64 和 arm64（覆盖 M1/M2/M3/M4）切片，旧 Intel 和新 Apple Silicon Mac 无需选择版本 |
-| macOS（图形界面） | `CoherencyLatency-macOS-GUI-v1.0.1209.zip` | Intel Mac：macOS 10.10 Yosemite（2014）；Apple Silicon Mac：macOS 11.0 | 原生 AppKit 界面，同一个 Universal 2 程序（x86_64 + arm64），内含 `.app` 应用包与独立可执行文件 |
-| Windows | `CoherencyLatency-Windows-v1.0.1209.exe` | x86 / x64：Windows Vista SP2（2009）；ARM64：Windows 10 | 单文件启动器自动匹配 x86、x64、ARM64 原生程序；x86 版按最基础的 32 位指令集编译（连 SSE2 都不要求），x64/ARM64 为各自架构的基准指令集 |
-| Windows（图形界面） | `CoherencyLatency-Windows-GUI-v1.0.1209.zip` | x86 / x64：Windows Vista SP2（2009）；ARM64：Windows 10 | 原生 Win32 界面，跟随系统深色模式与强调色；单文件启动器同样自动匹配 x86、x64、ARM64 |
-| Android（命令行） | `CoherencyLatency-Android-v1.0.1209.zip` | Android 4.1（API 16） | 四个独立可执行文件：arm64-v8a / armeabi-v7a / x86 / x86_64；在 Termux 或 adb shell 中运行 |
-| Android（图形界面） | `CoherencyLatency-Android-UI-v1.0.1209.apk` | Android 4.1（API 16） | 同一个 APK 内含 arm64-v8a、armeabi-v7a、x86、x86_64 四个原生库；versionCode 9；手机、平板、圆形手表、Android TV 通用 |
-| 鸿蒙 | 华为应用市场安装（源码见 `harmonyos/`） | 鸿蒙 5.0.0（API 12） | arm64-v8a 真机 / x86_64 模拟器；手机、折叠屏、阔折叠、三折叠、平板、2in1、电视、圆形/方形手表、车机（11 类设备形态已实测）；动态识别 2–20 个逻辑线程 |
+| macOS | `CoherencyLatency-macOS-v1.1.1216.zip` | Intel Mac：macOS 10.7 Lion（2011）；Apple Silicon Mac：macOS 11.0 Big Sur（2020） | 同一个 Universal 2 可执行文件，同时包含 x86_64 和 arm64（覆盖 M1/M2/M3/M4）切片，旧 Intel 和新 Apple Silicon Mac 无需选择版本 |
+| macOS（图形界面） | `CoherencyLatency-macOS-GUI-v1.1.1216.zip` | Intel Mac：macOS 10.10 Yosemite（2014）；Apple Silicon Mac：macOS 11.0 | 原生 AppKit 界面，同一个 Universal 2 程序（x86_64 + arm64），内含 `.app` 应用包与独立可执行文件 |
+| Windows | `CoherencyLatency-Windows-v1.1.1216.exe` | x86 / x64：Windows Vista SP2（2009）；ARM64：Windows 10 | 单文件启动器自动匹配 x86、x64、ARM64 原生程序；x86 版按最基础的 32 位指令集编译（连 SSE2 都不要求），x64/ARM64 为各自架构的基准指令集 |
+| Windows（图形界面） | `CoherencyLatency-Windows-GUI-v1.1.1216.zip` | x86 / x64：Windows Vista SP2（2009）；ARM64：Windows 10 | 原生 Win32 界面，跟随系统深色模式与强调色；单文件启动器同样自动匹配 x86、x64、ARM64 |
+| Android（命令行） | `CoherencyLatency-Android-v1.1.1216.zip` | Android 4.1（API 16） | 四个独立可执行文件：arm64-v8a / armeabi-v7a / x86 / x86_64；在 Termux 或 adb shell 中运行 |
+| Android（图形界面） | `CoherencyLatency-Android-UI-v1.1.1216.apk` | Android 4.1（API 16） | 同一个 APK 内含 arm64-v8a、armeabi-v7a、x86、x86_64 四个原生库；versionCode 10；手机、平板、圆形手表、Android TV 通用 |
+| 鸿蒙 | 华为应用市场安装（Release 资产中没有鸿蒙文件，不提供任何文件下载（不含 zip / HAP）） | HarmonyOS 5.0.0（API 12）及以上 | arm64-v8a 真机 / x86_64 模拟器；已覆盖手机、折叠、阔折叠、三折叠、平板、2in1、折叠 PC、电视、车机、圆表、儿童表（11 个实例 / 7 类镜像已实测）；动态识别 2–20 个逻辑线程 |
 
 几点说明：
 
@@ -57,7 +60,7 @@
 - **兼容旧系统的方式。** macOS 版不依赖较新系统才有的 C++ 运行库符号，10.10+ 才有的 QoS API 通过运行时 `dlsym` 动态获取、老系统自动跳过；Windows 版链接 `SUBSYSTEM 6.0` 并静态链接 CRT。
 - **ARM64 Windows** 上单文件启动器（本身是 x86）通过系统内置的模拟层运行，内部的 ARM64 原生程序直接执行，不经过模拟。
 - **架构自适应，不用选版本。** macOS 一个文件双架构，Windows 一个文件三架构，复制过去即可；`--version` 和 `--list` 可用来确认程序在你的机器上正常启动。
-- **鸿蒙通过应用市场分发。** 请到华为应用市场安装 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency；源码见本仓库 harmonyos/ 目录，自行构建后按包内《自行签名说明.md》签名。
+- **鸿蒙只通过应用市场分发。** Release 与成品包不提供任何鸿蒙文件（不含 zip / HAP）；正式版请到华为应用市场安装 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency，源码见仓库 harmonyos/ 目录，自行构建的 HAP 按该目录 README.md 的签名步骤签名。
 - **鸿蒙的兼容边界。** 已在 nova 12 Ultra 星耀版（ADA-AL10U，Kirin 9010L，9 线程 / 6 物理核，鸿蒙 7.0.0.111 / API 26）验证；API 12+ 的 arm64 设备通常可安装，但厂商调度器是否允许绑核必须实机确认，绑不住会显示 `N/A`。鸿蒙 4.x 及更早是安卓底座，请直接用 Android 版（APK 或命令行）；HarmonyOS NEXT 只有 arm64-v8a，不存在 32 位 ABI，本包也只提供 arm64-v8a 真机与 x86_64 模拟器两种。未逐台实测的后续机型仍需实机确认绑核。
 
 > 非官方移植项目，与 CapFrameX / CXWorld 没有隶属或背书关系。
@@ -66,18 +69,18 @@
 
 ## 下载
 
-最新版本：1.0.1209（Release 标签 [v1.0.0](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0)），四个平台统一版本号，共 7 个成品下载 + `SHA256SUMS.txt`（鸿蒙版请到华为应用市场安装）。
+最新版本：1.1.1216（Release 标签 [v1.1.1216](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.1.1216)），四个平台统一版本号，共 7 个成品资产 + `SHA256SUMS.txt`（Release 资产中没有鸿蒙文件）。
 
-| 平台 | 获取方式 |
+| 平台 | Release 文件 |
 |---|---|
-| macOS | [CoherencyLatency-macOS-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-macOS-v1.0.1209.zip) |
-| macOS（图形界面） | [CoherencyLatency-macOS-GUI-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-macOS-GUI-v1.0.1209.zip) |
-| Windows | [CoherencyLatency-Windows-v1.0.1209.exe](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Windows-v1.0.1209.exe) |
-| Windows（图形界面） | [CoherencyLatency-Windows-GUI-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Windows-GUI-v1.0.1209.zip) |
-| Android（命令行） | [CoherencyLatency-Android-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Android-v1.0.1209.zip) |
-| Android（图形界面） | [CoherencyLatency-Android-UI-v1.0.1209.apk](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-Android-UI-v1.0.1209.apk) |
-| 鸿蒙 | [华为应用市场安装](https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency)（源码见 [harmonyos/](harmonyos/)） |
-| 全部成品 | [CoherencyLatency-QuanBuChengPin-v1.0.1209.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.0.0/CoherencyLatency-QuanBuChengPin-v1.0.1209.zip) |
+| macOS | [CoherencyLatency-macOS-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-macOS-v1.1.1216.zip) |
+| macOS（图形界面） | [CoherencyLatency-macOS-GUI-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-macOS-GUI-v1.1.1216.zip) |
+| Windows | [CoherencyLatency-Windows-v1.1.1216.exe](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-Windows-v1.1.1216.exe) |
+| Windows（图形界面） | [CoherencyLatency-Windows-GUI-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-Windows-GUI-v1.1.1216.zip) |
+| Android（命令行） | [CoherencyLatency-Android-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-Android-v1.1.1216.zip) |
+| Android（图形界面） | [CoherencyLatency-Android-UI-v1.1.1216.apk](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-Android-UI-v1.1.1216.apk) |
+| 鸿蒙 | [华为应用市场（Release 资产中没有鸿蒙文件，不提供任何文件下载，不含 zip / HAP）](https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency) |
+| 全部成品 | [CoherencyLatency-QuanBuChengPin-v1.1.1216.zip](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/download/v1.1.1216/CoherencyLatency-QuanBuChengPin-v1.1.1216.zip) |
 
 macOS 版下载后解压得到一个可执行文件。如果首次打开被 Gatekeeper 拦截，请右键选择“打开”，或执行 `xattr -dr com.apple.quarantine CoherencyLatency` 清除隔离属性。
 
@@ -85,7 +88,7 @@ Windows 版是一个单文件 `.exe`：启动时自动选择与当前 Windows �
 
 Android 命令行版是一个 zip，解压后得到四个 ABI 的可执行文件，适合 Termux 或 `adb shell`；图形界面版是单个 APK，手机、平板、圆形手表和 Android TV 通用。两者都支持 Android 4.1（API 16）及以上。
 
-鸿蒙版请到华为应用市场安装 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency；源码见本仓库 harmonyos/ 目录，自行构建的 HAP 需按说明用 DevEco Studio 或 `hap-sign-tool` 签名后才能安装。
+鸿蒙版不提供任何文件下载（不含 zip / HAP），Release 资产里没有鸿蒙文件，请到华为应用市场安装 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency；源码见仓库 [harmonyos/](https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/tree/main/harmonyos) 目录，自行构建的 HAP 按该目录 README 的签名步骤用 DevEco Studio 或 `hap-sign-tool` 签名后才能安装。
 
 Windows 和 macOS 还各有一个**图形界面版**：同样的测量核心，界面按各自系统的原生风格重写（Windows 用 Win32 控件与系统强调色，macOS 用 AppKit 原生控件），默认窗口紧凑（竖向），点“开始测试”即测量全部逻辑线程，矩阵按延迟热力着色，测完自动把 CSV 存到“文档/CoherencyLatency”。图形界面版的详细说明见 [桌面图形界面使用说明](docs/GUI-使用说明.md)（[PDF](docs/GUI-使用说明.pdf)）。
 
@@ -104,7 +107,7 @@ Windows 和 macOS 还各有一个**图形界面版**：同样的测量核心，�
 - **macOS 无法硬绑定。** 程序只请求尽力而为的 QoS 提示，调度器仍可能在性能核与能效核之间迁移线程；矩阵下标是逻辑槽位，不是经过验证的物理核心编号，因此 macOS 不会出现 `N/A`。
 - **ARM 计时分辨率护栏。** 本地定时器每跳 > 10 ns 时（部分 ARM 平台）不做方向聚合，只保留窗口实测值，避免低分辨率定时器算错 SMT 相邻核对。
 - **x86 不做方向拆分。** x86 的 RDTSC 是每核独立的计数器，固件不保证各核同步；两核各读自己的时钟无法还原单程延迟（实测同一对的两个方向之和恒为 47 ns，单方向却在 1.6–44.3 ns 之间摆动）。x86/x86_64 上单元格改取「一次往返 / 2」，上下三角测的是同一个量，差异仅为独立测量的噪声；ARM64 / Apple Silicon 的 CNTVCT_EL0 与 mach_absolute_time 是系统级时基，仍按单方向测量。
-- **双遍的代价。** 耗时约 2 倍、数值整体略降，见上文「当前版本」。
+- **Windows / macOS / Android 双遍的代价。** 耗时约 2 倍、数值整体略降，见上文「当前版本」。鸿蒙版 1.1.1216 每个有序线程对只测 1 遍，不做双遍取小。
 
 ## 与原项目的关系
 
@@ -117,7 +120,7 @@ Windows 和 macOS 还各有一个**图形界面版**：同样的测量核心，�
 | CPU 亲和性 | Windows 线程亲和性 | Windows 用 `SetThreadAffinityMask` 并用 `GetCurrentProcessorNumber` 校验落点；Android 用 `sched_setaffinity` 并用 `sched_getcpu` 校验落点；鸿蒙用 `sched_setaffinity` 绑核并用 `sched_getcpu` 校验落点，绑不住显示 `N/A`；macOS 使用尽力而为的 QoS 提示 |
 | 线程 | 每次 run 都新建两个线程 | 每个核心对复用两个线程，逐轮同步 |
 | 矩阵内存 | O(n² × runs) 采样缓冲 | O(n²) 矩阵，在线取最小值，缓存行对象放在栈上 |
-| 统计 | 每个核心对取最快一轮 | 每个核心对取最快一轮；再叠加「整矩阵两遍、逐格取小」的稳定性机制 |
+| 统计 | 每个核心对取最快一轮 | 每个核心对取最快一轮；Windows / macOS / Android 再叠加「整矩阵两遍、逐格取小」的稳定性机制 |
 | 构建 | Visual Studio 解决方案 | macOS 用 CMake，Windows 用 MSVC 批处理脚本，Android 用 NDK r21e clang 脚本，鸿蒙用 DevEco Studio / hvigor |
 
 ## 本移植版新增的内容
@@ -128,11 +131,11 @@ Windows 和 macOS 还各有一个**图形界面版**：同样的测量核心，�
 
 **Android 原生移植。** 命令行版用 NDK r21e 交叉编译为 arm64-v8a、armeabi-v7a、x86、x86_64 四个 ABI，32 位最低 Android 4.1（API 16）；图形界面版是同一个 APK 内含四个原生库，手机、平板、圆形手表和 Android TV 自动适配。Android 版同样使用 `sched_setaffinity` 绑定核心并用 `sched_getcpu` 复核，绑核失败的核心对显示 `N/A`。
 
-**鸿蒙原生移植。** 测量核心用 C++ NAPI 模块，界面用 ArkTS；启动时探测可绑定逻辑线程，按实际线程数动态构建 2–20 的 N×N 矩阵；从 sysfs 读取 SMT、簇和最高性能核，无机型白名单；绑核失败或测量期间线程迁移的线程对显示 `N/A`。正式版请到华为应用市场安装 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency；源码见本仓库 harmonyos/ 目录，自行构建后需按《自行签名说明》签名。
+**鸿蒙原生移植。** 测量核心用 C++ NAPI 模块，界面用 ArkTS；启动时探测可绑定逻辑线程，按实际线程数动态构建 2–20 的 N×N 矩阵；从 sysfs 读取 SMT、簇和最高性能核，无机型白名单；绑核失败或测量期间线程迁移的线程对显示 `N/A`。1.1.1216 起每个有序线程对测 1 遍，最终延迟量化到 0.25 ns，界面显示再取 1 位小数（整数不带 `.0`）；原生 abort 卡死已修，停止后正常收敛。Release 与成品包不提供 zip / HAP；正式版通过华为应用市场分发 https://appgallery.huawei.com/app/detail?id=com.ddyibb.coherencylatency，源码见仓库 harmonyos/ 目录，自行构建的 HAP 需按该目录 README.md 签名。
 
 **修复最小值统计。** 原版源码在最小值判断循环里多了一个分号，导致结果实际取的是最后一次 run，而不是最快的 run。本移植版改为在所有 run 中取最小值。
 
-**稳定性机制（1.0.1209 新增）。** 整矩阵跑两遍、逐格取较小值，把跨运行的随机跳变压下去；这是在矩阵编排层做的改动，不改变单对测量的采样与统计口径。
+**稳定性机制（Windows / macOS / Android）。** 上一版起整矩阵跑两遍、逐格取较小值，把跨运行的随机跳变压下去；这是在矩阵编排层做的改动，不改变单对测量的采样与统计口径。鸿蒙版 1.1.1216 起每个有序线程对只测 1 遍，不再做双遍取小。
 
 **更低的运行开销。** 每个核心对只创建两个线程，用逐轮的启动闸门复用它们跑完所有 run，线程创建/销毁不再混进测量；计时改用整数高精度时钟（Windows `QueryPerformanceCounter`，macOS `mach_absolute_time`），不再受毫秒精度 `ftime` 限制。
 
@@ -159,7 +162,7 @@ Windows 和 macOS 还各有一个**图形界面版**：同样的测量核心，�
 | `-h, --help` | 显示帮助。 |
 | `--version` | 显示版本。 |
 
-命令行版同样默认跑两遍；`--runs` 只影响每一遍内部的轮数，不影响遍数。示例：
+Windows / macOS / Android 的命令行版同样默认跑两遍；`--runs` 只影响每一遍内部的轮数，不影响遍数。示例：
 
 ```text
 ./CoherencyLatency --cpus 8 --iterations 1000000 --runs 10 --mode bounce --yes
@@ -263,6 +266,16 @@ node "/path/to/DevEco Studio/tools/hvigor/bin/hvigorw.js" \
 ```
 
 产物为 `harmonyos/entry/build/default/outputs/default/entry-default-unsigned.hap`。仓库不包含签名证书；签名和安装步骤见 [harmonyos/README.md](harmonyos/README.md)。
+
+## 问题反馈与支持
+
+**① 入口**：各平台能力不同——鸿蒙版在应用底部「关于 · 开源许可 · 隐私说明 · 问题反馈」里点「问题反馈」，可直接导出诊断报告；Windows / macOS（图形界面与命令行）和 Android（APK 与命令行）没有内置反馈入口，按本节清单把文件发邮件即可。各平台的具体操作见对应手册的「问题反馈与支持」小节。
+
+**② 提交清单**：先完整跑完一轮测试；按对应平台手册的方式导出结果（鸿蒙版点「导出诊断报告」，其它平台导出 CSV）；把文件连同设备型号 / 系统版本 / 应用版本 / 问题现象 / 复现步骤一起发到 ddyibb@163.com，主题建议 `[CoherencyLatency] 设备型号 + 问题简述`。
+
+**③ 处理流程**：收到后先核对文件是否完整（结构是否齐全、哪些字段缺失、断在哪里），再按固定字段表分流到绑核 / 预算 / 时钟 / 截断四类，然后回信给结论。时限：4 小时内首响、24 小时内给结论、48 小时内给根因或下一步方案。
+
+**④ 隐私**：应用不联网、不上传，文件只在您点击导出时写入您选择的位置；您通过邮件主动发来的诊断报告只用于定位您反馈的问题。
 
 ## 第三方组件
 

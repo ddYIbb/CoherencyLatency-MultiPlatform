@@ -70,6 +70,11 @@ struct alignas(kAtomicAlignment) AtomicCell {
 // right after the worker observed round_go, the end right after its own
 // measurement loop returned.  Timing the window from the main thread would add
 // its scheduling delay to an edge of every sample.
+// A hand-off value no round can ever produce: a worker's expected value is
+// always current - 1, which is below 2 * iterations.  Parking it in the cell
+// tells a worker that is spinning inside a window that the run was aborted.
+constexpr std::uint64_t kAbortSentinel = ~static_cast<std::uint64_t>(0);
+
 struct StartGate {
     std::atomic<int> ready{0};
     std::atomic<int> round_go{0};
@@ -91,6 +96,11 @@ struct StartGate {
     // Core clock measured immediately before and immediately after the round.
     std::uint32_t round_mhz_before[2] = {0, 0};
     std::uint32_t round_mhz_after[2] = {0, 0};
+    // Hand-off cells of the pair being measured (task-250).  abort_pair()
+    // parks kAbortSentinel in them so a worker that is inside a bounce window
+    // when the abort lands can leave instead of waiting for a partner that has
+    // already left the round for good.
+    std::atomic<std::uint64_t>* abort_cell[2] = {nullptr, nullptr};
     std::mutex mutex;
     std::condition_variable cv;
 };
@@ -1531,6 +1541,13 @@ void bounce_worker(ThreadConfig* config) {
                 }
             }
             current += 2;
+        } else if (expected == kAbortSentinel) {
+            // task-250: the run was aborted while this window was open and the
+            // partner is not going to store again.  compare_exchange already
+            // loaded the cell, so leaving costs one register compare on the
+            // branch that was going to spin anyway; the successful hand-off
+            // path is byte for byte what it was.
+            break;
         }
     }
 }
@@ -1544,7 +1561,14 @@ void owned_worker(ThreadConfig* config) {
     const std::uint64_t limit = 2 * config->iterations;
 
     while (current <= limit) {
-        if (read_target.load(std::memory_order_acquire) == current - 1) {
+        const std::uint64_t observed =
+            read_target.load(std::memory_order_acquire);
+        if (observed == kAbortSentinel) {
+            // task-250: same release as the bounce worker; the value was
+            // loaded anyway, so the measuring path keeps its single load.
+            break;
+        }
+        if (observed == current - 1) {
             target.store(current, std::memory_order_release);
             if (stamps != nullptr) {
                 const std::uint64_t stored = (current - config->start) / 2;
@@ -2170,20 +2194,57 @@ void diag_timeline(const char* event, const std::string& detail) {
     }
 }
 
+// task-270: quantise every FINAL latency value to a multiple of 0.25 ns, the
+// same rule the reference implementation used (its CSV only ever holds 50 /
+// 50.25 / 50.5 / 50.75).  This is the only place the quantisation is defined.
+//
+// It applies to final values only: matrix cells, the live "latest value" the
+// running status line shows, the CSV export and the matrix section of the diag
+// report.  Raw evidence (samples, repeatability, dirs[].ns) never goes through
+// here and keeps its original fraction.  v >= 0 is quantised; NaN and the
+// engine's negative placeholder are returned untouched so N/A cannot turn into
+// a number.
+static inline float cl_quant_ns(float value) {
+    if (!std::isfinite(value) || value < 0.0f) {
+        return value;
+    }
+    return std::floor(value * 4.0f + 0.5f) / 4.0f;
+}
+
+// task-270: export format.  A quantised value may only appear as 50 / 50.25 /
+// 50.5 / 50.75: print two decimals, then drop trailing zeros and the trailing
+// dot (50.00 -> 50, 50.50 -> 50.5, 50.25 / 50.75 unchanged).  CSV cells and the
+// diag report's final values share this one formatter.
+std::string format_ns_final(float value) {
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.2f",
+                  static_cast<double>(cl_quant_ns(value)));
+    std::string text(buffer);
+    while (!text.empty() && text.back() == '0') {
+        text.pop_back();
+    }
+    if (!text.empty() && text.back() == '.') {
+        text.pop_back();
+    }
+    return text;
+}
+
 // P8-B: the cell-level value of a pair is null only when BOTH direction
 // records are null.  When exactly one direction was accepted its own number is
 // reported (it is never invented); when both exist the old mean is kept.
+// task-270: this IS a cell's final value, so it is quantised here once and
+// every caller (live poll value, diag cell finalNs) receives a 0.25 multiple.
 float diag_pair_value(float first, float second) {
     const bool first_ok = !std::isnan(first);
     const bool second_ok = !std::isnan(second);
     if (first_ok && second_ok) {
-        return (first + second) / 2.0f;
+        return cl_quant_ns((first + second) / 2.0f);
     }
     if (first_ok) {
-        return first;
+        return cl_quant_ns(first);
     }
     if (second_ok) {
-        return second;
+        return cl_quant_ns(second);
     }
     return std::numeric_limits<float>::quiet_NaN();
 }
@@ -2396,6 +2457,19 @@ bool abort_requested() {
 void abort_pair(StartGate& gate, int rounds) {
     gate.abort.store(true, std::memory_order_release);
     gate.round_go.store(rounds, std::memory_order_release);
+    // A worker that is inside a bounce window keeps re-reading the hand-off
+    // cell until its partner stores the next value.  Once the round loop is
+    // told to stop that partner may already have left the round for good, so
+    // the remaining worker has nothing left to wait for: parking the sentinel
+    // in both cells is what releases it.  The spin loop only pays one compare
+    // of the value compare_exchange already loaded, and only on the branch
+    // that used to spin (task-250).
+    for (int index = 0; index < 2; ++index) {
+        std::atomic<std::uint64_t>* cell = gate.abort_cell[index];
+        if (cell != nullptr) {
+            cell->store(kAbortSentinel, std::memory_order_release);
+        }
+    }
 }
 
 constexpr std::chrono::milliseconds kWaitSlice(20);
@@ -2920,6 +2994,10 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
     config2.rounds = static_cast<int>(runs) + 1;
     config2.slot = 1;
     config2.gate = &gate;
+    // task-250: expose both hand-off cells so abort_pair() can release a worker
+    // that is inside a window.
+    gate.abort_cell[0] = &target1.value;
+    gate.abort_cell[1] = &target2.value;
 
     // Spec 9A: per-hand-off stamps.  Small iteration counts have no room to
     // separate the stamp overhead from the hand-off, and huge ones would need
@@ -3987,6 +4065,178 @@ PairOutcome run_pair(int processor1, int processor2, int mask1, int mask2,
 // Measure the two SMT threads of the same physical core.  The vendor scheduler
 // refuses to bind CPU 4/6/8 on their own, but a group mask (both siblings in the
 // affinity set) is accepted when the two workers start one after the other.
+// ---------------------------------------------------------------------------
+// Diag extras (task-191): repeatability, same-core control, environment
+// sampling and an affinity self-check.  Everything below only *records* extra
+// evidence; the measurement path (run_pair / pinning / estimator) is untouched,
+// so a run with diagEnable(false) behaves exactly as before.
+// ---------------------------------------------------------------------------
+struct DiagRepeatRecord {
+    int row = 0;
+    int column = 0;
+    int processor_a = 0;
+    int processor_b = 0;
+    bool reverse = false;
+    int repeats = 0;
+    int rounds = 0;
+    float value_ns = NAN;
+    float mean_ns = NAN;
+    float median_ns = NAN;
+    float min_ns = NAN;
+    float max_ns = NAN;
+    float stddev_ns = NAN;
+    long long elapsed_ms = 0;
+    std::string skip;
+    std::vector<float> repeat_values;
+};
+
+struct DiagSameCoreRecord {
+    int physical = 0;
+    int cpu = 0;
+    int peer = -1;
+    float ns = NAN;
+    bool ok = false;
+    std::string reason;
+};
+
+struct DiagEnvSampleRecord {
+    long long t_ms = 0;
+    std::string phase;
+    std::string json;
+};
+
+std::mutex g_diag_extra_mutex;
+std::vector<DiagRepeatRecord> g_diag_repeats;
+std::vector<DiagSameCoreRecord> g_diag_same_core;
+std::vector<DiagEnvSampleRecord> g_diag_env_samples;
+std::string g_diag_affinity_check = "null";
+// P10-E: 结构化诊断附加状态。只在采集点记账，不改变测量、绑核与估计器。
+struct DiagAffEntry {
+    int cpu;
+    bool ok;
+    bool set_ok;
+    bool read_ok;
+    int set_errno;
+    int read_errno;
+    int landed_count;
+    int landed_cpu;
+};
+std::vector<DiagAffEntry> g_diag_aff_entries;   // guarded by g_diag_extra_mutex
+std::string g_diag_env_error_items;             // guarded by g_diag_extra_mutex
+std::atomic<double> g_diag_peak_thermal_c{-1.0};
+std::atomic<double> g_diag_peak_batt_c{-1.0};
+std::mutex g_diag_freq_mutex;
+long long g_diag_freq_min_khz[256] = {};
+long long g_diag_freq_max_khz[256] = {};
+std::atomic<long long> g_diag_repeat_budget_ms{60000};
+std::atomic<long long> g_diag_repeat_used_ms{0};
+std::atomic<bool> g_diag_env_stop{false};
+std::thread g_diag_env_thread;
+
+void diag_env_sampler_start();
+void diag_env_sampler_stop();
+std::string diag_collect_env_json(const char* phase);
+std::string diag_affinity_selfcheck_json(const std::vector<int>& cpus);
+
+float diag_sample_mean(const std::vector<float>& values) {
+    if (values.empty()) {
+        return NAN;
+    }
+    double sum = 0.0;
+    for (float value : values) {
+        sum += value;
+    }
+    return static_cast<float>(sum / static_cast<double>(values.size()));
+}
+
+float diag_sample_median(std::vector<float> values) {
+    if (values.empty()) {
+        return NAN;
+    }
+    std::sort(values.begin(), values.end());
+    const std::size_t middle = values.size() / 2;
+    if ((values.size() & 1U) != 0U) {
+        return values[middle];
+    }
+    return 0.5f * (values[middle - 1] + values[middle]);
+}
+
+float diag_sample_stddev(const std::vector<float>& values, float mean) {
+    if (values.size() < 2 || std::isnan(mean)) {
+        return NAN;
+    }
+    double sum = 0.0;
+    for (float value : values) {
+        const double delta = static_cast<double>(value) - static_cast<double>(mean);
+        sum += delta * delta;
+    }
+    return static_cast<float>(
+        std::sqrt(sum / static_cast<double>(values.size() - 1)));
+}
+
+// Record one direction's repeatability: value_ns is the number the cell already
+// reports, extra_values are the repeated measurements of the same direction.
+void diag_record_repeat(int row, int column, int processor_a, int processor_b,
+                        bool reverse, float value_ns,
+                        const std::vector<float>& extra_values,
+                        long long elapsed_ms, const std::string& skip) {
+    DiagRepeatRecord record;
+    record.row = row;
+    record.column = column;
+    record.processor_a = processor_a;
+    record.processor_b = processor_b;
+    record.reverse = reverse;
+    record.value_ns = value_ns;
+    record.elapsed_ms = elapsed_ms;
+    record.skip = skip;
+    if (!std::isnan(value_ns)) {
+        record.repeat_values.push_back(value_ns);
+    }
+    for (float value : extra_values) {
+        if (!std::isnan(value)) {
+            record.repeat_values.push_back(value);
+        }
+    }
+    record.repeats = static_cast<int>(record.repeat_values.size());
+    record.rounds = record.repeats;
+    if (!record.repeat_values.empty()) {
+        record.mean_ns = diag_sample_mean(record.repeat_values);
+        record.median_ns = diag_sample_median(record.repeat_values);
+        float lowest = record.repeat_values[0];
+        float highest = record.repeat_values[0];
+        for (float value : record.repeat_values) {
+            lowest = std::min(lowest, value);
+            highest = std::max(highest, value);
+        }
+        record.min_ns = lowest;
+        record.max_ns = highest;
+        record.stddev_ns =
+            diag_sample_stddev(record.repeat_values, record.mean_ns);
+    }
+    std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+    g_diag_repeats.push_back(record);
+}
+
+void diag_reset_extras() {
+    std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+    g_diag_repeats.clear();
+    g_diag_same_core.clear();
+    g_diag_env_samples.clear();
+    g_diag_affinity_check = "null";
+    g_diag_aff_entries.clear();
+    g_diag_env_error_items.clear();
+    g_diag_peak_thermal_c.store(-1.0, std::memory_order_relaxed);
+    g_diag_peak_batt_c.store(-1.0, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(g_diag_freq_mutex);
+        for (int cpu = 0; cpu < 256; ++cpu) {
+            g_diag_freq_min_khz[cpu] = 0;
+            g_diag_freq_max_khz[cpu] = 0;
+        }
+    }
+    g_diag_repeat_used_ms.store(0, std::memory_order_relaxed);
+}
+
 bool run_thread_pairs(std::uint64_t iterations, std::uint64_t runs,
                       bool owned_mode, std::vector<ThreadPairResult>* results) {
     g_shared.thread_done.store(0, std::memory_order_release);
@@ -4052,11 +4302,83 @@ bool run_thread_pairs(std::uint64_t iterations, std::uint64_t runs,
         ThreadPairResult result;
         result.first = first;
         result.second = second;
-        result.latency_ns = best;
+        // task-270: same-core SMT pair is a final value too.
+        result.latency_ns = cl_quant_ns(best);
         results->push_back(result);
         g_shared.thread_done.fetch_add(1, std::memory_order_acq_rel);
     }
     return true;
+}
+
+// task-191: same-core control.  run_pair() refuses to put both workers on one
+// logical CPU (it requires two distinct hardware threads), so the honest
+// self-to-self number for a physical core is the hand-off between its two SMT
+// sibling threads: same L1/L2, same core, two execution contexts.  A core
+// without an SMT sibling cannot be measured this way and is reported with a
+// reason instead of a fabricated number.
+void diag_same_core_sweep(const std::vector<int>& cpus,
+                          std::uint64_t iterations, bool owned_mode) {
+    if (!g_diag_enabled.load(std::memory_order_relaxed) || cpus.empty()) {
+        return;
+    }
+    const long long sweep_start_ns = steady_now_ns();
+    for (std::size_t index = 0; index < cpus.size(); ++index) {
+        const int cpu = cpus[index];
+        const int physical = read_physical_core_key(cpu);
+        DiagSameCoreRecord record;
+        record.physical = physical;
+        record.cpu = cpu;
+        int siblings[8] = {0};
+        const int sibling_count = read_smt_siblings(physical, siblings, 8);
+        if (sibling_count < 2) {
+            record.reason = "no-smt-sibling";
+        } else {
+            const int first = siblings[0];
+            const int second = siblings[1];
+            record.peer = first == cpu ? second : first;
+            const int group_mask = -100 - first;
+            const std::uint64_t pair_iters =
+                std::min<std::uint64_t>(iterations, 20000);
+            std::string reason;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                const PairOutcome outcome =
+                    run_pair(physical, physical, group_mask, group_mask,
+                             pair_iters, 1, owned_mode, first, second, false,
+                             true, false);
+                if (outcome.aborted) {
+                    reason = "aborted";
+                    break;
+                }
+                if (outcome.affinity_ok && !std::isnan(outcome.latency_ns)) {
+                    record.ns = outcome.latency_ns;
+                    record.ok = true;
+                    reason.clear();
+                    break;
+                }
+                reason = outcome.na_reason.empty() ? "pin-failed"
+                                                  : outcome.na_reason;
+            }
+            if (!record.ok) {
+                record.reason = reason.empty() ? "pin-failed" : reason;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+            g_diag_same_core.push_back(record);
+        }
+        if ((steady_now_ns() - sweep_start_ns) / 1000000 > 45000) {
+            for (std::size_t rest = index + 1; rest < cpus.size(); ++rest) {
+                DiagSameCoreRecord skipped;
+                skipped.physical = read_physical_core_key(cpus[rest]);
+                skipped.cpu = cpus[rest];
+                skipped.reason = "budget";
+                std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+                g_diag_same_core.push_back(skipped);
+            }
+            break;
+        }
+    }
+    diag_timeline("same-core", "cores=" + std::to_string(cpus.size()));
 }
 
 // ---------------------------------------------------------------------------
@@ -4100,9 +4422,8 @@ std::string build_csv(const std::vector<float>& matrix,
                 if (std::isnan(value)) {
                     output += "N/A";
                 } else {
-                    std::snprintf(buffer, sizeof(buffer), "%.6g",
-                                  static_cast<double>(value));
-                    output += buffer;
+                    // task-270: 50 / 50.25 / 50.5 / 50.75 only.
+                    output += format_ns_final(value);
                 }
             }
         }
@@ -4119,15 +4440,38 @@ std::string build_csv(const std::vector<float>& matrix,
             if (std::isnan(pair.latency_ns)) {
                 output += "N/A";
             } else {
-                std::snprintf(buffer, sizeof(buffer), "%.6g",
-                              static_cast<double>(pair.latency_ns));
-                output += buffer;
+                // task-270: same four shapes as the matrix above.
+                output += format_ns_final(pair.latency_ns);
             }
             output.push_back('\n');
         }
     }
 
     return output;
+}
+
+// task-223 D3：中止时把「已经测到的部分结果」也发布出去（矩阵 + CSV），让 UI 能导出部分结果。
+// 只在 abort 分支调用；正常完成路径一行不经过这里，CSV 仍由同一个 build_csv 生成，格式同源。
+// 未测格在原生侧以 -1 占位，发布前统一转成 NaN，于是 CSV 里显示 N/A 而不是 -1。
+void publish_partial_run(const std::vector<float>& matrix,
+                         const std::vector<int>& cpus, int n, bool thread_mode) {
+    if (n <= 0 ||
+        matrix.size() < static_cast<std::size_t>(n) * static_cast<std::size_t>(n)) {
+        return;
+    }
+    std::vector<float> partial = matrix;
+    for (float& value : partial) {
+        if (!(value > 0.0f)) {
+            value = std::numeric_limits<float>::quiet_NaN();
+        }
+    }
+    const std::vector<ThreadPairResult> no_pairs;
+    std::string csv = build_csv(partial, cpus, no_pairs, thread_mode);
+    std::lock_guard<std::mutex> lock(g_shared.mutex);
+    g_shared.matrix = std::move(partial);
+    g_shared.cpus = cpus;
+    g_shared.n = n;
+    g_shared.csv = std::move(csv);
 }
 
 // ---------------------------------------------------------------------------
@@ -4332,17 +4676,22 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 std::uint64_t iterations, std::uint64_t runs, bool owned_mode,
                 bool thread_mode) {
     const int n = static_cast<int>(cpus.size());
-    // -1.0f marks "not measured yet" so the two-pass minimum can tell a
-    // fresh cell from a real 0; the diagonal is restored to 0.0f at the end.
+    // -1.0f marks "not measured yet" so the per-cell minimum (and the recovery
+    // sweep) can tell a fresh cell from a real 0; the diagonal is restored to
+    // 0.0f at the end.
     std::vector<float> matrix(static_cast<std::size_t>(n) * n, -1.0f);
     const int total_pairs = n * n - n;
-    // Two full passes over the pair order, per-cell minimum.  Run-to-run
-    // jumps come from machine-wide state drift (frequency, cluster idle
-    // states), not from per-round noise, so independent passes minutes apart
-    // sample that drift; the minimum keeps the peak-coherency semantics.
-    // Progress counts both passes and stays strictly increasing so the
-    // ArkUI poller keeps refreshing (it ignores non-increasing done).
-    const int pass_total = total_pairs * 2;
+    // task-270 (user decision, 2026-12-13): ONE pass over the pair order.
+    // The old layout ran the same pair order twice and kept the per-cell
+    // minimum - that is the "2 遍取低" the user asked to drop.  pair_order
+    // holds the i<j triangles and one visit measures BOTH directions, so one
+    // pass yields exactly n*(n-1) measurements: every ordered pair measured
+    // once, each direction kept on its own (never averaged, never mirrored).
+    // pass_pass counts those two directions per visit, which is why the total
+    // below is total_pairs and not total_pairs * 2.
+    // Progress stays strictly increasing so the ArkUI poller keeps refreshing
+    // (it ignores non-increasing done).
+    const int pass_total = total_pairs;
     g_shared.total.store(pass_total, std::memory_order_relaxed);
     g_shared.done.store(0, std::memory_order_relaxed);
     // Retry-waste budget (P0-3 rework).  Reset per run: the counter describes
@@ -4493,6 +4842,14 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                              return first_parked && !second_parked;
                          });
     }
+    // task-191: diagnose-only pre-flight - prove every core in this run can
+    // actually be pinned (sched_setaffinity + read-back, errno reported), and
+    // start the 5 s environment sampler.  Both are no-ops when diag is off.
+    if (g_diag_enabled.load(std::memory_order_relaxed)) {
+        g_diag_affinity_check = diag_affinity_selfcheck_json(cpus);
+        diag_timeline("affinity-selfcheck", "cores=" + std::to_string(n));
+        diag_env_sampler_start();
+    }
     // P9-B: setup ends when the pair loop opens.
     const long long diag_loop_start_ns = steady_now_ns();
     {
@@ -4502,7 +4859,8 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
         diag_timeline("phase-setup", "ms=" + std::to_string(diag_setup_ms));
     }
     try {
-        for (int pass = 0; pass < 2 && !aborted; ++pass) {
+        // task-270: one round ("测一轮"), see pass_total above.
+        for (int pass = 0; pass < 1 && !aborted; ++pass) {
         for (const std::pair<int, int>& pair_index : pair_order) {
             const int row = pair_index.first;
             const int column = pair_index.second;
@@ -4683,7 +5041,8 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 // handful of patient retries turns that into a reliable pin
                 // without changing what is measured.
                 for (int retry = 0;
-                     retry < retry_limit && !result.affinity_ok && !result.pin_landing_mismatch &&
+                     retry < retry_limit && !result.aborted &&
+                     !result.affinity_ok && !result.pin_landing_mismatch &&
                      within_budget();
                      ++retry) {
                     RetryWasteTimer ladder_waste;
@@ -4757,7 +5116,8 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                     const int thread_a = reverse ? cpus[column] : cpus[row];
                     const int thread_b = reverse ? cpus[row] : cpus[column];
                     for (int retry = 0;
-                         retry < 24 && !result.affinity_ok && !result.pin_landing_mismatch && within_budget();
+                         retry < 24 && !result.aborted && !result.affinity_ok &&
+                         !result.pin_landing_mismatch && within_budget();
                          ++retry) {
                         RetryWasteTimer ladder_waste;
                         std::this_thread::sleep_for(
@@ -4982,7 +5342,15 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                     }
                     int round = 0;
                     int consecutive_conflicts = 0;
-                    while (!result.affinity_ok && !result.pin_landing_mismatch &&
+                    // task-250: this wait re-enters run_pair (a pin plus two
+                    // worker starts) every 120 ms for up to 12 s.  After an
+                    // abort no window can ever be accepted, so the loop used
+                    // to spend the whole remaining budget re-measuring a
+                    // direction that was already given up: that is the
+                    // 4.2-4.4 s "stop" tail (and the doubled one in
+                    // diagnostic mode).  The abort flag is the only new exit.
+                    while (!result.aborted && !result.affinity_ok &&
+                           !result.pin_landing_mismatch &&
                            std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now() - wait_start)
                                    .count() < wait_budget_ms) {
@@ -5215,10 +5583,63 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 aborted = true;
                 break;
             }
+            // task-270: both directions are still measured here - one visit
+            // fills (row, column) and (column, row), which is what makes one
+            // single pass cover all n*(n-1) ordered pairs.  What the user
+            // asked to drop is the second full pass over the same order, not
+            // the opposite direction.
             const PairOutcome backward = measure_direction(true);
             if (backward.aborted) {
                 aborted = true;
                 break;
+            }
+            // task-191: in diag mode each direction is measured up to three
+            // times, bounded by a 60 s repeat budget, so the report can carry a
+            // mean / median / min / max / stddev per direction.  The number
+            // reported for the cell is still the one from the primary
+            // measurement above; repeats only add evidence.
+            if (g_diag_enabled.load(std::memory_order_relaxed) && pass == 0) {
+                for (int which = 0; which < 2; ++which) {
+                    // task-250: a repeat measured after the abort request is
+                    // waste, and it was the second half of the doubled
+                    // diagnostic stop latency.
+                    if (abort_requested()) {
+                        break;
+                    }
+                    const bool repeats_reverse = which == 1;
+                    const long long repeat_start_ns = steady_now_ns();
+                    std::vector<float> extra_values;
+                    std::string repeat_skip;
+                    for (int extra = 1; extra < 3; ++extra) {
+                        if (g_diag_repeat_used_ms.load(std::memory_order_relaxed) >=
+                            g_diag_repeat_budget_ms.load(std::memory_order_relaxed)) {
+                            repeat_skip = "repeat-budget-spent";
+                            break;
+                        }
+                        const PairOutcome repeat_outcome =
+                            measure_direction(repeats_reverse);
+                        if (repeat_outcome.aborted) {
+                            repeat_skip = "aborted";
+                            break;
+                        }
+                        if (repeat_outcome.affinity_ok &&
+                            !std::isnan(repeat_outcome.latency_ns)) {
+                            extra_values.push_back(repeat_outcome.latency_ns);
+                        }
+                        const long long spent_ms =
+                            (steady_now_ns() - repeat_start_ns) / 1000000;
+                        g_diag_repeat_used_ms.store(
+                            g_diag_repeat_used_ms.load(std::memory_order_relaxed) +
+                                spent_ms,
+                            std::memory_order_relaxed);
+                    }
+                    diag_record_repeat(
+                        row, column, cpus[row], cpus[column], repeats_reverse,
+                        repeats_reverse ? backward.latency_ns : forward.latency_ns,
+                        extra_values,
+                        (steady_now_ns() - repeat_start_ns) / 1000000,
+                        repeat_skip);
+                }
             }
             // Result-quality telemetry (P1-7): a direction that never pinned
             // and one that pinned but kept too few rounds are different
@@ -5240,11 +5661,15 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 }
             }
             burst.finish();
+            // task-270: the matrix cell holds a final value, so it is
+            // quantised at the moment it is produced.  build_csv(), the
+            // Matrix() NAPI and the diag report's matrix section all read
+            // this same array, so they cannot disagree.
             float upper = forward.affinity_ok
-                              ? forward.latency_ns
+                              ? cl_quant_ns(forward.latency_ns)
                               : std::numeric_limits<float>::quiet_NaN();
             float lower = backward.affinity_ok
-                              ? backward.latency_ns
+                              ? cl_quant_ns(backward.latency_ns)
                               : std::numeric_limits<float>::quiet_NaN();
             // A direction that could not be pinned simply stays N/A: only the
             // direction that worked writes its own cell, and the opposite cell
@@ -5259,6 +5684,9 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                 matrix[static_cast<std::size_t>(row) * n + column];
             const float prior_lower =
                 matrix[static_cast<std::size_t>(column) * n + row];
+            // task-270: with a single pass each cell has exactly one sample, so
+            // the minimum below only ever matters when the recovery sweep has
+            // already filled the cell.
             matrix[static_cast<std::size_t>(row) * n + column] =
                 (prior_upper >= 0.0f && upper >= 0.0f && upper < prior_upper)
                     ? upper
@@ -5377,6 +5805,7 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
     }
 
     if (aborted) {
+        publish_partial_run(matrix, cpus, n, thread_mode);
         g_shared.state.store(kAborted, std::memory_order_release);
         return;
     }
@@ -5580,7 +6009,7 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                                  "RECOVERYFAIL row=%{public}d col=%{public}d rev=%{public}d what=unknown",
                                  row, column, 0);
                 }
-                matrix[first] = recovered_first;
+                matrix[first] = cl_quant_ns(recovered_first);
                 if (recovered_first >= 0.0f) {
                     mark_final_conflict(row, column, false, false);
                 }
@@ -5611,7 +6040,7 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
                                  "RECOVERYFAIL row=%{public}d col=%{public}d rev=%{public}d what=unknown",
                                  row, column, 1);
                 }
-                matrix[second] = recovered_second;
+                matrix[second] = cl_quant_ns(recovered_second);
                 if (recovered_second >= 0.0f) {
                     mark_final_conflict(row, column, true, false);
                 }
@@ -5639,6 +6068,7 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
         diag_timeline("phase-recovery", "ms=" + std::to_string(diag_recovery_ms));
     }
     if (aborted) {
+        publish_partial_run(matrix, cpus, n, thread_mode);
         g_shared.state.store(kAborted, std::memory_order_release);
         return;
     }
@@ -5658,6 +6088,7 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
     std::string thread_text;
     if (!thread_mode) {
         if (!run_thread_pairs(iterations, runs, owned_mode, &thread_pairs)) {
+            publish_partial_run(matrix, cpus, n, thread_mode);
             g_shared.state.store(kAborted, std::memory_order_release);
             return;
         }
@@ -5936,6 +6367,27 @@ void run_matrix(const std::vector<int>& cpus, const std::vector<int>& masks,
         g_shared.thread_pairs = std::move(thread_text);
         g_shared.quality_note = quality_note;
         g_shared.error.clear();
+    }
+    // task-191: diagnose-only post-flight - stop the sampler, take the closing
+    // environment sample and measure the same-core control.  No-op when diag
+    // is off.
+    diag_env_sampler_stop();
+    if (g_diag_enabled.load(std::memory_order_relaxed)) {
+        {
+            DiagEnvSampleRecord closing;
+            closing.phase = "after";
+            {
+                std::lock_guard<std::mutex> lock(g_diag_mutex);
+                closing.t_ms =
+                    g_diag_started_ms > 0
+                        ? steady_now_ns() / 1000000 - g_diag_started_ms
+                        : 0;
+            }
+            closing.json = diag_collect_env_json("after");
+            std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+            g_diag_env_samples.push_back(closing);
+        }
+        diag_same_core_sweep(cpus, iterations, owned_mode);
     }
     // Diagnostics (cl-diag-3): close the run window and keep the SMT pairs so
     // diagReport() can describe a finished run without re-reading the CSV.
@@ -6799,6 +7251,17 @@ std::string diag_json_float(float value) {
     return std::string(buffer);
 }
 
+// task-270: one FINAL latency value as a JSON number.  Quantised, then printed
+// with the export formatter, so a report can only contain 50 / 50.25 / 50.5 /
+// 50.75 for the matrix, cells[].finalNs and threadPairs[].ns.  Raw samples keep
+// using diag_json_float() above (4 decimals, original fraction).
+std::string diag_json_ns(float value) {
+    if (!std::isfinite(value)) {
+        return "null";
+    }
+    return format_ns_final(value);
+}
+
 std::string diag_json_number(double value) {
     if (!std::isfinite(value)) {
         return "null";
@@ -6945,6 +7408,571 @@ std::string diag_power_json() {
     return json;
 }
 
+int diag_count_processes() {
+    DIR* directory = opendir("/proc");
+    if (directory == nullptr) {
+        return -1;
+    }
+    int count = 0;
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(directory)) != nullptr) {
+        const char* name = entry->d_name;
+        if (name[0] == '\0') {
+            continue;
+        }
+        bool numeric = true;
+        for (const char* cursor = name; *cursor != '\0'; ++cursor) {
+            if (*cursor < '0' || *cursor > '9') {
+                numeric = false;
+                break;
+            }
+        }
+        if (numeric) {
+            ++count;
+        }
+    }
+    closedir(directory);
+    return count;
+}
+
+std::string diag_core_freqs_json() {
+    std::string array = "[";
+    const int cpu_total = static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+    for (int cpu = 0; cpu < cpu_total && cpu < 256; ++cpu) {
+        long long khz = 0;
+        const bool ok = diag_read_int(
+            diag_cpu_freq_path(cpu, "scaling_cur_freq").c_str(), &khz);
+        if (ok && cpu >= 0 && cpu < 256) {
+            std::lock_guard<std::mutex> lock(g_diag_freq_mutex);
+            if (g_diag_freq_max_khz[cpu] < khz) {
+                g_diag_freq_max_khz[cpu] = khz;
+            }
+            if (g_diag_freq_min_khz[cpu] == 0 || g_diag_freq_min_khz[cpu] > khz) {
+                g_diag_freq_min_khz[cpu] = khz;
+            }
+        }
+        if (cpu != 0) {
+            array += ",";
+        }
+        array += ok ? std::to_string(khz) : std::string("null");
+    }
+    array += "]";
+    return array;
+}
+
+// P10-E: 读 /proc/meminfo 的某个 kB 字段；读不到返回 -1（JSON 里写 null，不写 0 假值）。
+long long diag_meminfo_kb(const char* key) {
+    const std::string text = diag_read_text("/proc/meminfo");
+    const std::string needle(key);
+    const std::size_t at = text.find(needle);
+    if (at == std::string::npos) {
+        return -1;
+    }
+    const char* cursor = text.c_str() + at + needle.size();
+    while (*cursor == ' ' || *cursor == '\t') {
+        ++cursor;
+    }
+    const long long value = std::strtoll(cursor, nullptr, 10);
+    return value > 0 ? value : -1;
+}
+
+// P10-E: 采样瞬间的 CPU / 电池峰值温度：只升不降，供 analysis 判定热降频。
+void diag_track_thermal_peaks() {
+    DIR* directory = opendir("/sys/class/thermal");
+    if (directory != nullptr) {
+        struct dirent* entry = nullptr;
+        while ((entry = readdir(directory)) != nullptr) {
+            if (std::strncmp(entry->d_name, "thermal_zone", 12) != 0) {
+                continue;
+            }
+            const std::string path =
+                std::string("/sys/class/thermal/") + entry->d_name + "/temp";
+            long long milli = 0;
+            if (!diag_read_int(path.c_str(), &milli)) {
+                continue;
+            }
+            const double celsius = static_cast<double>(milli) / 1000.0;
+            double previous = g_diag_peak_thermal_c.load(std::memory_order_relaxed);
+            while (celsius > previous &&
+                   !g_diag_peak_thermal_c.compare_exchange_weak(previous, celsius)) {
+            }
+        }
+        closedir(directory);
+    }
+    long long batt = 0;
+    if (diag_read_int("/sys/class/power_supply/battery/temp", &batt)) {
+        const double celsius = static_cast<double>(batt) / 10.0;
+        double previous = g_diag_peak_batt_c.load(std::memory_order_relaxed);
+        while (celsius > previous &&
+               !g_diag_peak_batt_c.compare_exchange_weak(previous, celsius)) {
+        }
+    }
+}
+
+// P10-E: 进程 CPU 占用 top5（开机以来 tick 占比，用于判断谁在干扰，不追求瞬时精度）。
+std::string diag_top_processes_json() {
+    struct ProcRow {
+        int pid;
+        long long ticks;
+        std::string name;
+    };
+    std::vector<ProcRow> rows;
+    long long total_ticks = 0;
+    {
+        const std::string stat = diag_read_text("/proc/stat");
+        if (!stat.empty() && stat.compare(0, 4, "cpu ") == 0) {
+            const std::size_t end = stat.find('\n');
+            const std::string first =
+                end == std::string::npos ? stat : stat.substr(0, end);
+            const char* cursor = first.c_str() + 4;
+            char* stop = nullptr;
+            while (*cursor != '\0') {
+                const long long value = std::strtoll(cursor, &stop, 10);
+                if (stop == cursor) {
+                    break;
+                }
+                total_ticks += value;
+                cursor = stop;
+            }
+        }
+    }
+    DIR* directory = opendir("/proc");
+    if (directory != nullptr) {
+        struct dirent* entry = nullptr;
+        while ((entry = readdir(directory)) != nullptr) {
+            const char* name = entry->d_name;
+            if (name[0] < '1' || name[0] > '9') {
+                continue;
+            }
+            bool numeric = true;
+            for (const char* ch = name; *ch != '\0'; ++ch) {
+                if (*ch < '0' || *ch > '9') {
+                    numeric = false;
+                    break;
+                }
+            }
+            if (!numeric) {
+                continue;
+            }
+            const std::string base = std::string("/proc/") + name;
+            const std::string stat = diag_read_text((base + "/stat").c_str());
+            if (stat.empty()) {
+                continue;
+            }
+            const std::size_t close_at = stat.rfind(')');
+            const std::size_t open_at = stat.find('(');
+            if (close_at == std::string::npos || open_at == std::string::npos ||
+                open_at > close_at) {
+                continue;
+            }
+            ProcRow row;
+            row.pid = std::atoi(name);
+            row.name = stat.substr(open_at + 1, close_at - open_at - 1);
+            // ')' 之后：state 是第 3 个字段；utime / stime 是第 14 / 15 个。
+            const char* cursor = stat.c_str() + close_at + 1;
+            int field = 2;
+            long long utime = 0;
+            long long stime = 0;
+            char* stop = nullptr;
+            while (*cursor != '\0' && field < 15) {
+                while (*cursor == ' ') {
+                    ++cursor;
+                }
+                if (field == 13) {
+                    utime = std::strtoll(cursor, &stop, 10);
+                } else if (field == 14) {
+                    stime = std::strtoll(cursor, &stop, 10);
+                } else {
+                    (void)std::strtoll(cursor, &stop, 10);
+                }
+                if (stop == cursor) {
+                    break;
+                }
+                cursor = stop;
+                ++field;
+            }
+            row.ticks = utime + stime;
+            rows.push_back(row);
+        }
+        closedir(directory);
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const ProcRow& a, const ProcRow& b) { return a.ticks > b.ticks; });
+    std::string json = "[";
+    const std::size_t keep = rows.size() < 5 ? rows.size() : 5;
+    for (std::size_t index = 0; index < keep; ++index) {
+        if (index != 0) {
+            json += ",";
+        }
+        json += "{\"pid\":";
+        json += std::to_string(rows[index].pid);
+        json += ",\"name\":";
+        json += diag_json_string_or_null(rows[index].name);
+        json += ",\"ticks\":";
+        json += std::to_string(rows[index].ticks);
+        json += ",\"cpuSharePct\":";
+        json += total_ticks > 0
+                    ? diag_json_number(100.0 * static_cast<double>(rows[index].ticks) /
+                                       static_cast<double>(total_ticks))
+                    : std::string("null");
+        json += "}";
+    }
+    json += "]";
+    return json;
+}
+
+// P10-E: 缓存层次（cpu0 的 index*）：解释延迟量级与共享关系。
+std::string diag_cache_json() {
+    std::string array = "[";
+    bool first = true;
+    for (int index = 0; index < 8; ++index) {
+        const std::string base = "/sys/devices/system/cpu/cpu0/cache/index" +
+                                 std::to_string(index) + "/";
+        long long level = 0;
+        if (!diag_read_int((base + "level").c_str(), &level)) {
+            continue;
+        }
+        long long line = 0;
+        const bool has_line =
+            diag_read_int((base + "coherency_line_size").c_str(), &line);
+        long long ways = 0;
+        const bool has_ways =
+            diag_read_int((base + "ways_of_associativity").c_str(), &ways);
+        if (!first) {
+            array += ",";
+        }
+        first = false;
+        array += "{\"level\":";
+        array += std::to_string(level);
+        array += ",\"type\":";
+        array += diag_json_string_or_null(diag_read_text((base + "type").c_str()));
+        array += ",\"sizeText\":";
+        array += diag_json_string_or_null(diag_read_text((base + "size").c_str()));
+        array += ",\"coherencyLineSize\":";
+        array += diag_json_int_or_null(has_line, line);
+        array += ",\"waysOfAssociativity\":";
+        array += diag_json_int_or_null(has_ways, ways);
+        array += ",\"sharedCpuList\":";
+        array += diag_json_string_or_null(
+            diag_read_text((base + "shared_cpu_list").c_str()));
+        array += "}";
+    }
+    array += "]";
+    return array;
+}
+
+// P10-E: 导出时的额外静态信息：缓存层次 / 内核 / 构建身份 / 页大小。
+std::string diag_extra_json() {
+    std::string json = "{\"cache\":";
+    json += diag_cache_json();
+    json += ",\"kernelVersion\":";
+    json += diag_json_string_or_null(diag_read_text("/proc/version"));
+    json += ",\"pageSizeBytes\":";
+    json += std::to_string(static_cast<long long>(sysconf(_SC_PAGESIZE)));
+    json += ",\"buildType\":";
+#ifdef NDEBUG
+    json += "\"release\"";
+#else
+    json += "\"debug\"";
+#endif
+    json += ",\"compiler\":";
+    json += diag_json_string_or_null(std::string("clang ") + __VERSION__);
+    json += ",\"pointerBits\":";
+    json += std::to_string(static_cast<long long>(sizeof(void*) * 8));
+    json += ",\"buildDate\":";
+    json += diag_json_string_or_null(std::string(__DATE__) + " " + __TIME__);
+    json += "}";
+    return json;
+}
+std::string diag_collect_env_json(const char* phase) {
+    std::string json = "{\"phase\":";
+    json += diag_json_string_or_null(phase);
+    json += ",\"tMs\":";
+    {
+        std::lock_guard<std::mutex> lock(g_diag_mutex);
+        json += std::to_string(
+            g_diag_started_ms > 0 ? steady_now_ns() / 1000000 - g_diag_started_ms
+                                  : 0);
+    }
+    const std::string load_text = diag_read_text("/proc/loadavg");
+    json += ",\"loadavg\":";
+    json += diag_json_string_or_null(load_text);
+    double loads[3] = {NAN, NAN, NAN};
+    long long running = -1;
+    long long threads_total = -1;
+    {
+        std::string token;
+        int token_index = 0;
+        for (std::size_t at = 0; at <= load_text.size(); ++at) {
+            const char ch = at < load_text.size() ? load_text[at] : ' ';
+            if (ch == ' ' || ch == '\n' || ch == '\t') {
+                if (!token.empty()) {
+                    if (token_index < 3) {
+                        loads[token_index] = std::strtod(token.c_str(), nullptr);
+                    } else if (token_index == 3) {
+                        const std::size_t slash = token.find('/');
+                        if (slash != std::string::npos) {
+                            running = std::strtoll(
+                                token.substr(0, slash).c_str(), nullptr, 10);
+                            threads_total = std::strtoll(
+                                token.substr(slash + 1).c_str(), nullptr, 10);
+                        }
+                    }
+                    ++token_index;
+                    token.clear();
+                }
+            } else {
+                token.push_back(ch);
+            }
+        }
+    }
+    json += ",\"load1\":";
+    json += std::isnan(loads[0]) ? std::string("null") : diag_json_number(loads[0]);
+    json += ",\"load5\":";
+    json += std::isnan(loads[1]) ? std::string("null") : diag_json_number(loads[1]);
+    json += ",\"load15\":";
+    json += std::isnan(loads[2]) ? std::string("null") : diag_json_number(loads[2]);
+    json += ",\"tasksRunning\":";
+    json += running >= 0 ? std::to_string(running) : std::string("null");
+    json += ",\"tasksTotal\":";
+    json += threads_total >= 0 ? std::to_string(threads_total)
+                               : std::string("null");
+    const int process_count = diag_count_processes();
+    json += ",\"processes\":";
+    json += process_count >= 0 ? std::to_string(process_count)
+                              : std::string("null");
+    json += ",\"memAvailableKb\":";
+    {
+        const std::string meminfo = diag_read_text("/proc/meminfo");
+        const std::string key = "MemAvailable:";
+        const std::size_t at = meminfo.find(key);
+        long long available_kb = -1;
+        if (at != std::string::npos) {
+            const char* cursor = meminfo.c_str() + at + key.size();
+            while (*cursor == ' ' || *cursor == '\t') {
+                ++cursor;
+            }
+            available_kb = std::strtoll(cursor, nullptr, 10);
+        }
+        json += available_kb >= 0 ? std::to_string(available_kb)
+                                  : std::string("null");
+    }
+    const std::string freqs_json = diag_core_freqs_json();
+    json += ",\"coresFreqKhz\":";
+    json += freqs_json;
+    json += ",\"pressureCpu\":";
+    json += diag_json_string_or_null(diag_read_text("/proc/pressure/cpu"));
+    json += ",\"pageSizeBytes\":";
+    json += std::to_string(static_cast<long long>(sysconf(_SC_PAGESIZE)));
+    json += ",\"memTotalKb\":";
+    json += diag_json_int_or_null(diag_meminfo_kb("MemTotal:") > 0,
+                                  diag_meminfo_kb("MemTotal:"));
+    json += ",\"memFreeKb\":";
+    json += diag_json_int_or_null(diag_meminfo_kb("MemFree:") > 0,
+                                  diag_meminfo_kb("MemFree:"));
+    json += ",\"topProcesses\":";
+    json += diag_top_processes_json();
+    const std::string kernel_text = diag_read_text("/proc/version");
+    json += ",\"kernelVersion\":";
+    json += diag_json_string_or_null(kernel_text);
+    diag_track_thermal_peaks();
+    const std::string thermal_json = diag_thermal_json();
+    const std::string power_json = diag_power_json();
+    json += ",\"thermal\":";
+    json += thermal_json;
+    json += ",\"power\":";
+    json += power_json;
+    json += ",\"errors\":[";
+    {
+        std::string error_items;
+        bool first_error = true;
+        const auto add_error = [&json, &first_error, &error_items](
+                                   const char* item, const char* path,
+                                   const char* error) {
+            if (!first_error) {
+                json += ",";
+            }
+            if (!error_items.empty()) {
+                error_items += ", ";
+            }
+            error_items += item;
+            first_error = false;
+            json += "{\"item\":";
+            json += diag_json_string_or_null(item);
+            json += ",\"path\":";
+            json += diag_json_string_or_null(path);
+            json += ",\"error\":";
+            json += diag_json_string_or_null(error);
+            json += "}";
+        };
+        if (load_text.empty()) {
+            add_error("loadavg", "/proc/loadavg", "read-failed");
+        }
+        if (process_count <= 1) {
+            add_error("processes", "/proc", "listing-denied-or-self-only");
+        }
+        if (freqs_json.find_first_not_of("[],null") == std::string::npos) {
+            add_error("coresFreqKhz",
+                      "/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq",
+                      "read-failed");
+        }
+        if (thermal_json == "[]" || thermal_json == "{}") {
+            add_error("thermal", "/sys/class/thermal/thermal_zone*",
+                      "read-failed");
+        }
+        if (power_json.find("\"capacityPct\":null") != std::string::npos) {
+            add_error("power", "/sys/class/power_supply/battery", "read-failed");
+        }
+        if (kernel_text.empty()) {
+            add_error("kernelVersion", "/proc/version", "read-failed");
+        }
+        std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+        g_diag_env_error_items = error_items;
+    }
+    json += "]}";
+    return json;
+}
+
+void diag_env_sampler_stop() {
+    g_diag_env_stop.store(true, std::memory_order_relaxed);
+    if (g_diag_env_thread.joinable()) {
+        g_diag_env_thread.join();
+    }
+}
+
+void diag_env_sampler_start() {
+    diag_env_sampler_stop();
+    if (!g_diag_enabled.load(std::memory_order_relaxed)) {
+        return;
+    }
+    {
+        DiagEnvSampleRecord first;
+        first.phase = "before";
+        first.json = diag_collect_env_json("before");
+        std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+        g_diag_env_samples.push_back(first);
+    }
+    g_diag_env_stop.store(false, std::memory_order_relaxed);
+    g_diag_env_thread = std::thread([]() {
+        for (int tick = 0; tick < 48; ++tick) {
+            for (int slice = 0; slice < 50; ++slice) {
+                if (g_diag_env_stop.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (g_diag_env_stop.load(std::memory_order_relaxed)) {
+                return;
+            }
+            DiagEnvSampleRecord sample;
+            sample.phase = "during";
+            {
+                std::lock_guard<std::mutex> lock(g_diag_mutex);
+                sample.t_ms =
+                    g_diag_started_ms > 0
+                        ? steady_now_ns() / 1000000 - g_diag_started_ms
+                        : 0;
+            }
+            sample.json = diag_collect_env_json("during");
+            std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+            g_diag_env_samples.push_back(sample);
+        }
+    });
+}
+
+std::string diag_affinity_selfcheck_json(const std::vector<int>& cpus) {
+    cpu_set_t original;
+    CPU_ZERO(&original);
+    const bool have_original = sched_getaffinity(0, sizeof(original), &original) == 0;
+    bool all_ok = have_original;
+    std::string json = "{\"allOk\":";
+    std::string entries;
+    bool first_entry = true;
+    for (std::size_t index = 0; index < cpus.size(); ++index) {
+        const int cpu = cpus[index];
+        cpu_set_t target;
+        CPU_ZERO(&target);
+        CPU_SET(cpu, &target);
+        errno = 0;
+        const int set_rc = sched_setaffinity(0, sizeof(target), &target);
+        const int set_errno = set_rc == 0 ? 0 : errno;
+        bool read_ok = false;
+        int read_errno = 0;
+        int landed_count = 0;
+        int landed_cpu = -1;
+        if (set_rc == 0) {
+            cpu_set_t back;
+            CPU_ZERO(&back);
+            errno = 0;
+            read_ok = sched_getaffinity(0, sizeof(back), &back) == 0;
+            if (!read_ok) {
+                read_errno = errno;
+            } else {
+                for (int candidate = 0; candidate < CPU_SETSIZE; ++candidate) {
+                    if (CPU_ISSET(candidate, &back)) {
+                        ++landed_count;
+                        if (landed_cpu < 0) {
+                            landed_cpu = candidate;
+                        }
+                    }
+                }
+            }
+        }
+        const bool entry_ok =
+            set_rc == 0 && read_ok && landed_count == 1 && landed_cpu == cpu;
+        if (!entry_ok) {
+            all_ok = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+            DiagAffEntry aff;
+            aff.cpu = cpu;
+            aff.ok = entry_ok;
+            aff.set_ok = set_rc == 0;
+            aff.read_ok = read_ok;
+            aff.set_errno = set_errno;
+            aff.read_errno = read_errno;
+            aff.landed_count = landed_count;
+            aff.landed_cpu = landed_cpu;
+            g_diag_aff_entries.push_back(aff);
+        }
+        std::string entry = "{\"cpu\":";
+        entry += std::to_string(cpu);
+        entry += ",\"setOk\":";
+        entry += set_rc == 0 ? "true" : "false";
+        entry += ",\"setErrno\":";
+        entry += std::to_string(set_errno);
+        entry += ",\"readOk\":";
+        entry += read_ok ? "true" : "false";
+        entry += ",\"readErrno\":";
+        entry += std::to_string(read_errno);
+        entry += ",\"landedCount\":";
+        entry += std::to_string(landed_count);
+        entry += ",\"landedCpu\":";
+        entry += landed_cpu >= 0 ? std::to_string(landed_cpu)
+                                 : std::string("null");
+        entry += ",\"ok\":";
+        entry += entry_ok ? "true" : "false";
+        entry += "}";
+        if (!first_entry) {
+            entries += ",";
+        }
+        first_entry = false;
+        entries += entry;
+        if (have_original) {
+            sched_setaffinity(0, sizeof(original), &original);
+        }
+    }
+    if (have_original) {
+        sched_setaffinity(0, sizeof(original), &original);
+    }
+    json += all_ok ? "true" : "false";
+    json += ",\"cpus\":[";
+    json += entries;
+    json += "]}";
+    return json;
+}
+
 napi_value DiagEnable(napi_env env, napi_callback_info info) {
     std::size_t argc = 1;
     napi_value argv[1] = {nullptr};
@@ -6960,7 +7988,12 @@ napi_value DiagEnable(napi_env env, napi_callback_info info) {
         g_diag_timeline.clear();
     }
     if (enabled) {
+        // task-191: every diagnostic round starts from a clean slate.
+        diag_reset_extras();
         diag_timeline("diag-enable", "");
+    } else {
+        // Never leave the 5 s sampler running after diag is turned off.
+        diag_env_sampler_stop();
     }
     return undefined_value(env);
 }
@@ -6998,7 +8031,7 @@ std::string diag_cell_json(const DiagCell& cell) {
     json += ",\"crossCluster\":";
     json += cell.cross_cluster ? "true" : "false";
     json += ",\"finalNs\":";
-    json += diag_json_float(cell.final_ns);
+    json += diag_json_ns(cell.final_ns);
     json += ",\"naReason\":";
     json += diag_json_string_or_null(cell.na_reason);
     // P8-A: per-pass bookkeeping, so an accepted pass that a later
@@ -7119,6 +8152,364 @@ std::string diag_cell_json(const DiagCell& cell) {
 // linked in this module) with every string escaped; the size is capped at
 // 1.8 MB by dropping trailing cells, and cellsTruncated/cellsKept/cellsDropped
 // record exactly how many survived.
+// P10-E: 自动结论。用户只发一个 JSON 过来，报告自己必须指出问题在哪。
+std::string diag_analysis_json(long long na_cells, long long cells_total,
+                               int matrix_n, bool ran, long long elapsed_ms,
+                               unsigned quality_flags) {
+    struct Finding {
+        std::string severity;
+        std::string code;
+        std::string title;
+        std::string detail;
+        std::string cpus;
+        std::string action;
+    };
+    std::vector<Finding> findings;
+    const auto add = [&findings](const char* severity, const char* code,
+                                 const std::string& title, const std::string& detail,
+                                 const std::string& cpus, const std::string& action) {
+        Finding item;
+        item.severity = severity;
+        item.code = code;
+        item.title = title;
+        item.detail = detail;
+        item.cpus = cpus;
+        item.action = action;
+        findings.push_back(item);
+    };
+
+    // 1) 绑定自检：内核拒绝掩码或把线程重定向到别的核。
+    std::string aff_fail_cpus;
+    int aff_fail_count = 0;
+    int aff_checked = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+        for (const DiagAffEntry& entry : g_diag_aff_entries) {
+            ++aff_checked;
+            if (entry.ok) {
+                continue;
+            }
+            ++aff_fail_count;
+            if (!aff_fail_cpus.empty()) {
+                aff_fail_cpus += ",";
+            }
+            aff_fail_cpus += std::to_string(entry.cpu);
+        }
+    }
+    if (aff_fail_count > 0) {
+        add("error", "PIN_MASK_REJECTED", "部分 CPU 拒绝绑定掩码或落点不符",
+            "逐核自检 " + std::to_string(aff_checked) + " 个 CPU，其中 " +
+                std::to_string(aff_fail_count) +
+                " 个失败（errno 见 affinitySelfCheck；内核可能 park 了整簇或改写了掩码）",
+            "[" + aff_fail_cpus + "]",
+            "这些核参与的方向会 N/A；换未 park 的核重跑，或把该簇从矩阵里排除");
+    }
+
+    // 1b) 同核对照：本机能不能用双线程法测对角线。
+    {
+        std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+        if (!g_diag_same_core.empty()) {
+            int ok_count = 0;
+            int no_smt = 0;
+            int other = 0;
+            std::string failed_cpus;
+            for (const DiagSameCoreRecord& rec : g_diag_same_core) {
+                if (rec.ok) {
+                    ++ok_count;
+                    continue;
+                }
+                if (rec.reason == "no-smt-sibling") {
+                    ++no_smt;
+                } else {
+                    ++other;
+                }
+                if (!failed_cpus.empty()) {
+                    failed_cpus += ",";
+                }
+                failed_cpus += std::to_string(rec.cpu);
+            }
+            if (ok_count == 0 && no_smt > 0 && other == 0) {
+                add("info", "SAME_CORE_UNAVAILABLE",
+                    "本机无法测量同核（对角线）延迟",
+                    "所有物理核都没有 SMT 兄弟线程（no-smt-sibling），双线程同核法不可用；"
+                    "跨核矩阵数值不受影响，诊断关闭时的行为与数值也不受影响。",
+                    "[" + failed_cpus + "]",
+                    "需要同核对照时请在有 SMT 的设备上重跑；本机只参考跨核数值");
+            } else if (ok_count == 0) {
+                add("warn", "SAME_CORE_FAILED", "同核对照测量全部失败",
+                    "同核扫描没有拿到有效数值（no-smt-sibling=" +
+                        std::to_string(no_smt) + "，其它=" +
+                        std::to_string(other) + "）",
+                    "[" + failed_cpus + "]",
+                    "看 sameCore[].reason；若为 pin 失败，参考绑核自检那一条");
+            }
+        }
+    }
+
+    // 1c) 环境采集覆盖率：哪些项被系统拒绝。
+    {
+        std::string env_errors;
+        {
+            std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+            env_errors = g_diag_env_error_items;
+        }
+        if (!env_errors.empty()) {
+            add("warn", "ENV_COLLECTION_PARTIAL",
+                "部分环境采集项被系统拒绝",
+                "以下字段为 null，具体 path 见 envSamples[].errors：" + env_errors +
+                    "。这些项不影响线程延迟矩阵与结论，但会减少定位热/负载问题的手段。",
+                "[]",
+                "模拟器或受限沙箱常见；在真机上重跑通常能读到负载、频率与温度");
+        }
+    }
+
+    // 2) 热降频：温度峰值 + 每核频率跌落。
+    const double peak_thermal =
+        g_diag_peak_thermal_c.load(std::memory_order_relaxed);
+    const double peak_batt = g_diag_peak_batt_c.load(std::memory_order_relaxed);
+    if (peak_thermal >= 85.0 || peak_batt >= 45.0) {
+        add("error", "THERMAL_THROTTLE", "测试期间温度过高，存在明显降频",
+            "峰值 " + std::to_string(peak_thermal) + "C（SOC）/ " +
+                std::to_string(peak_batt) + "C（电池），已超过安全阈值",
+            "[]", "冷却到室温后重跑；对照 envSamples 里的 thermal 看温度何时冲高");
+    } else if (peak_thermal >= 75.0 || peak_batt >= 42.0) {
+        add("warn", "THERMAL_THROTTLE", "测试期间温度偏高",
+            "峰值 " + std::to_string(peak_thermal) + "C（SOC）/ " +
+                std::to_string(peak_batt) + "C（电池）",
+            "[]", "若数值比历史偏低，先冷却再跑一次确认");
+    }
+    int dropped_cores = 0;
+    std::string dropped_list;
+    long long lowest_freq = -1;
+    long long highest_freq = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_diag_freq_mutex);
+        for (int cpu = 0; cpu < 256; ++cpu) {
+            const long long low = g_diag_freq_min_khz[cpu];
+            const long long high = g_diag_freq_max_khz[cpu];
+            if (low <= 0 || high <= 0) {
+                continue;
+            }
+            if (lowest_freq < 0 || low < lowest_freq) {
+                lowest_freq = low;
+            }
+            if (high > highest_freq) {
+                highest_freq = high;
+            }
+            if (low * 100 < high * 70) {
+                ++dropped_cores;
+                if (!dropped_list.empty()) {
+                    dropped_list += ",";
+                }
+                dropped_list += std::to_string(cpu);
+            }
+        }
+    }
+    if (dropped_cores > 0) {
+        add("warn", "CLOCK_THROTTLE", "有核心在测试期间明显跌频",
+            std::to_string(dropped_cores) + " 个核的最低频率低于自身峰值的 70%（" +
+                std::to_string(lowest_freq) + "~" + std::to_string(highest_freq) +
+                " kHz）",
+            "[" + dropped_list + "]",
+            "同一台机器两次耗时不一时优先看这一条；冷却后重跑对比");
+    }
+
+    // 3) 采样漂移：重复测量的离散度。
+    int drift_dirs = 0;
+    int repeated_dirs = 0;
+    int skipped_dirs = 0;
+    double worst_cv = 0.0;
+    std::string drift_text;
+    {
+        std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+        for (const DiagRepeatRecord& record : g_diag_repeats) {
+            if (!record.skip.empty()) {
+                ++skipped_dirs;
+                continue;
+            }
+            if (record.repeats < 3) {
+                continue;
+            }
+            ++repeated_dirs;
+            const double mean = record.mean_ns;
+            if (!(mean > 0.0) || !std::isfinite(record.stddev_ns)) {
+                continue;
+            }
+            const double cv = record.stddev_ns / mean;
+            if (cv > worst_cv) {
+                worst_cv = cv;
+            }
+            if (cv > 0.35 && drift_dirs < 6) {
+                ++drift_dirs;
+                if (!drift_text.empty()) {
+                    drift_text += ",";
+                }
+                drift_text += "(" + std::to_string(record.row) + "," +
+                              std::to_string(record.column) +
+                              (record.reverse ? ",rev)" : ",fwd)");
+            }
+        }
+    }
+    if (drift_dirs > 0) {
+        add("warn", "SAMPLE_DRIFT", "部分方向重复测量离散度过大",
+            std::to_string(drift_dirs) + " 个方向变异系数 > 35%（最大 " +
+                std::to_string(worst_cv) + "，已重复 " +
+                std::to_string(repeated_dirs) + " 个方向）",
+            "[" + drift_text + "]",
+            "先看同组内的相对差异；这种方向多半被噪声或线程迁移污染");
+    }
+    if (skipped_dirs > 0) {
+        add("info", "REPEAT_SKIPPED", "部分方向的重复测量被跳过",
+            std::to_string(skipped_dirs) +
+                " 个方向因 60 s 预算或绑核失败没有完成 3 遍",
+            "[]", "需要更稳的统计时，缩小矩阵规模后重跑诊断轮");
+    }
+
+    // 4) 时间归因：七段之和必须等于 elapsedMs。
+    long long stage_sum = 0;
+    bool any_stage = false;
+    const std::atomic<long long>* stage_atoms[7] = {
+        &g_diag_stage_setup_ms,   &g_diag_stage_pin_wait_ms,
+        &g_diag_stage_measure_ms, &g_diag_stage_recovery_ms,
+        &g_diag_stage_slow_plateau_ms, &g_diag_stage_cooldown_ms,
+        &g_diag_stage_other_ms};
+    for (const std::atomic<long long>* atom : stage_atoms) {
+        const long long value = atom->load(std::memory_order_relaxed);
+        if (value > 0) {
+            any_stage = true;
+        }
+        stage_sum += value;
+    }
+    if (ran && elapsed_ms > 0) {
+        const long long slack = elapsed_ms / 50 > 5 ? elapsed_ms / 50 : 5;
+        const long long gap = stage_sum - elapsed_ms;
+        const long long absolute_gap = gap < 0 ? -gap : gap;
+        if (any_stage && absolute_gap > slack) {
+            add("warn", "TIME_UNACCOUNTED", "阶段耗时之和与总耗时不一致",
+                "sum(stages)=" + std::to_string(stage_sum) + " ms，elapsedMs=" +
+                    std::to_string(elapsed_ms) + " ms，差 " +
+                    std::to_string(absolute_gap) + " ms",
+                "[]", "otherMs 偏大说明有时间花在未命名阶段，需要扩展 timeline");
+        }
+    }
+
+    // 5) 可用格子比例。
+    double na_ratio = 0.0;
+    if (cells_total > 0) {
+        na_ratio = static_cast<double>(na_cells) / static_cast<double>(cells_total);
+    }
+    if (cells_total > 0 && na_cells >= cells_total) {
+        add("error", "NOTHING_MEASURED", "整轮没有任何可用格子",
+            "全部 " + std::to_string(cells_total) + " 格都不可用",
+            "[]", "先解决绑核失败（PIN_MASK_REJECTED）再看数值");
+    } else if (na_ratio > 0.34) {
+        add("warn", "NA_RATIO_HIGH", "不可用格子比例偏高",
+            std::to_string(na_cells) + "/" + std::to_string(cells_total) + " 格不可用",
+            "[]", "只比较可用格子；N/A 集中在哪个核见 matrix 与 affinitySelfCheck");
+    }
+
+    // 6) 本轮质量位。
+    if ((quality_flags & kQualityBudget) != 0) {
+        add("warn", "RUN_TRUNCATED", "墙钟预算截断了本轮",
+            "本轮未跑完全部格子（quality.flagsDict 里的 Budget）",
+            "[]", "缩小矩阵或减少 iterations 后重跑");
+    }
+    if ((quality_flags & kQualityDiscard) != 0) {
+        add("warn", "ROUNDS_DISCARDED", "被丢弃的轮次过多",
+            "quality.flagsDict 里出现 Discard", "[]",
+            "系统干扰或调度抖动；静置设备后重跑");
+    }
+    if ((quality_flags & kQualityViolation) != 0) {
+        add("warn", "PLACEMENT_VIOLATION", "放置监视触发过",
+            "有采样没有落在请求的 CPU 上", "[]",
+            "看 run 段的 landings 直方图，确认是否被迁移到小核");
+    }
+    if ((quality_flags & kQualityClockDip) != 0) {
+        add("info", "CLOCK_NOT_BOOSTED", "本轮在未升频的时钟上运行",
+            "quality.flagsDict 里出现 ClockDip", "[]",
+            "数值偏高属预期；插电静置后重跑");
+    }
+    if (g_diag_repeat_used_ms.load(std::memory_order_relaxed) >=
+        g_diag_repeat_budget_ms.load(std::memory_order_relaxed)) {
+        add("info", "REPEAT_BUDGET_SPENT", "重复测量用满预算",
+            "repeatability 只覆盖前 " +
+                std::to_string(g_diag_repeat_used_ms.load(std::memory_order_relaxed)) +
+                " ms 的方向",
+            "[]", "需要全矩阵重复统计时缩小矩阵规模");
+    }
+
+    // 汇总 verdict / dataQuality。
+    int errors = 0;
+    int warns = 0;
+    std::string codes;
+    for (const Finding& finding : findings) {
+        if (finding.severity == "error") {
+            ++errors;
+        } else if (finding.severity == "warn") {
+            ++warns;
+        }
+        if (!codes.empty()) {
+            codes += ",";
+        }
+        codes += finding.code;
+    }
+    std::string verdict;
+    if (!ran) {
+        verdict = "本轮没有完整跑完（ran=false），报告只有设备与环境信息，不能据此判断延迟。";
+    } else if (errors > 0) {
+        verdict = "本轮有 " + std::to_string(errors) + " 个阻断问题、" +
+                  std::to_string(warns) + " 个可疑点（" + codes +
+                  "）；先解决阻断项，再看矩阵数值。";
+    } else if (warns > 0) {
+        verdict = "本轮采集完整，但有 " + std::to_string(warns) + " 个可疑点（" +
+                  codes + "）；数值可用，需结合 findings 解释。";
+    } else {
+        verdict = "本轮采集完整，未发现绑核、漂移、热降频或时间归因异常，数值可直接对比。";
+    }
+    const char* level = errors > 0 ? "bad" : (warns > 0 ? "warn" : "good");
+
+    std::string json = "{\"findings\":[";
+    for (std::size_t index = 0; index < findings.size(); ++index) {
+        if (index != 0) {
+            json += ",";
+        }
+        const Finding& finding = findings[index];
+        json += "{\"severity\":";
+        json += diag_json_string_or_null(finding.severity);
+        json += ",\"code\":";
+        json += diag_json_string_or_null(finding.code);
+        json += ",\"title\":";
+        json += diag_json_string_or_null(finding.title);
+        json += ",\"detail\":";
+        json += diag_json_string_or_null(finding.detail);
+        json += ",\"cpus\":";
+        json += finding.cpus.empty() ? std::string("[]") : finding.cpus;
+        json += ",\"action\":";
+        json += diag_json_string_or_null(finding.action);
+        json += "}";
+    }
+    json += "],\"verdict\":";
+    json += diag_json_string_or_null(verdict);
+    json += ",\"dataQuality\":{\"level\":";
+    json += diag_json_string_or_null(std::string(level));
+    json += ",\"issues\":[";
+    for (std::size_t index = 0; index < findings.size(); ++index) {
+        if (index != 0) {
+            json += ",";
+        }
+        json += diag_json_string_or_null(findings[index].code);
+    }
+    json += "],\"matrixNullCells\":";
+    json += std::to_string(na_cells);
+    json += ",\"diagonalCells\":";
+    json += std::to_string(matrix_n);
+    json += ",\"comparedCells\":";
+    json += std::to_string(cells_total);
+    json += ",\"matrixNullRatio\":";
+    json += diag_json_number(na_ratio);
+    json += "},\"analysisVersion\":1}";
+    return json;
+}
 napi_value DiagReport(napi_env env, napi_callback_info) {
     std::string json;
     try {
@@ -7561,7 +8952,7 @@ napi_value DiagReport(napi_env env, napi_callback_info) {
             json += ",\"second\":";
             json += std::to_string(thread_pairs[index].second);
             json += ",\"ns\":";
-            json += diag_json_float(thread_pairs[index].latency_ns);
+            json += diag_json_ns(thread_pairs[index].latency_ns);
             json += "}";
         }
         json += "],\"timeline\":[";
@@ -7577,7 +8968,118 @@ napi_value DiagReport(napi_env env, napi_callback_info) {
             json += diag_json_string_or_null(timeline[index].detail);
             json += "}";
         }
-        json += "]},\"matrix\":[";
+        json += "]";
+        // task-191: repeatability / same-core control / environment samples /
+        // affinity self-check, emitted inside the run object.  Every collection
+        // is empty when the round ran with diagEnable(false).
+        {
+            std::lock_guard<std::mutex> lock(g_diag_extra_mutex);
+            const auto json_or_null = [](float value) {
+                return std::isnan(value) ? std::string("null")
+                                         : diag_json_float(value);
+            };
+            json += ",\"repeatability\":[";
+            for (std::size_t index = 0; index < g_diag_repeats.size(); ++index) {
+                if (index != 0) {
+                    json += ",";
+                }
+                const DiagRepeatRecord& record = g_diag_repeats[index];
+                json += "{\"row\":" + std::to_string(record.row);
+                json += ",\"column\":" + std::to_string(record.column);
+                json += ",\"processorA\":" + std::to_string(record.processor_a);
+                json += ",\"processorB\":" + std::to_string(record.processor_b);
+                json += ",\"reverse\":";
+                json += record.reverse ? "true" : "false";
+                json += ",\"repeats\":" + std::to_string(record.repeats);
+                json += ",\"rounds\":" + std::to_string(record.rounds);
+                json += ",\"valueNs\":" + json_or_null(record.value_ns);
+                json += ",\"meanNs\":" + json_or_null(record.mean_ns);
+                json += ",\"medianNs\":" + json_or_null(record.median_ns);
+                json += ",\"minNs\":" + json_or_null(record.min_ns);
+                json += ",\"maxNs\":" + json_or_null(record.max_ns);
+                json += ",\"stddevNs\":" + json_or_null(record.stddev_ns);
+                json += ",\"elapsedMs\":" + std::to_string(record.elapsed_ms);
+                json += ",\"skip\":";
+                json += diag_json_string_or_null(record.skip);
+                json += ",\"values\":[";
+                for (std::size_t value_index = 0;
+                     value_index < record.repeat_values.size(); ++value_index) {
+                    if (value_index != 0) {
+                        json += ",";
+                    }
+                    json += diag_json_float(record.repeat_values[value_index]);
+                }
+                json += "]}";
+            }
+            json += "],\"sameCore\":[";
+            for (std::size_t index = 0; index < g_diag_same_core.size(); ++index) {
+                if (index != 0) {
+                    json += ",";
+                }
+                const DiagSameCoreRecord& record = g_diag_same_core[index];
+                json += "{\"physicalCore\":" + std::to_string(record.physical);
+                json += ",\"cpu\":" + std::to_string(record.cpu);
+                json += ",\"peer\":";
+                json += record.peer >= 0 ? std::to_string(record.peer)
+                                         : std::string("null");
+                json += ",\"ns\":" + json_or_null(record.ns);
+                json += ",\"ok\":";
+                json += record.ok ? "true" : "false";
+                json += ",\"reason\":";
+                json += diag_json_string_or_null(record.reason);
+                json += "}";
+            }
+            json += "],\"envSamples\":[";
+            for (std::size_t index = 0; index < g_diag_env_samples.size(); ++index) {
+                if (index != 0) {
+                    json += ",";
+                }
+                const DiagEnvSampleRecord& record = g_diag_env_samples[index];
+                json += record.json.empty()
+                            ? std::string("null")
+                            : record.json;
+            }
+            json += "],\"affinitySelfCheck\":";
+            json += g_diag_affinity_check.empty() ? std::string("null")
+                                                 : g_diag_affinity_check;
+            json += ",\"repeatBudgetMs\":";
+            json += std::to_string(
+                g_diag_repeat_budget_ms.load(std::memory_order_relaxed));
+            json += ",\"repeatUsedMs\":";
+            json += std::to_string(
+                g_diag_repeat_used_ms.load(std::memory_order_relaxed));
+            json += ",\"diagExtrasVersion\":1";
+        }
+        json += "},\"analysis\":";
+        {
+            long long na_cells = 0;
+            for (int row_index = 0; row_index < matrix_n; ++row_index) {
+                for (int column_index = 0; column_index < matrix_n;
+                     ++column_index) {
+                    if (row_index == column_index) {
+                        continue;  // 对角线是同核延迟，另有 sameCore 段，不计入缺失
+                    }
+                    const std::size_t cell_index =
+                        static_cast<std::size_t>(row_index) * matrix_n +
+                        column_index;
+                    const double value =
+                        cell_index < matrix.size() ? matrix[cell_index] : NAN;
+                    if (!(value > 0.0) || !std::isfinite(value)) {
+                        ++na_cells;
+                    }
+                }
+            }
+            const long long elapsed_for_analysis =
+                (started_ms > 0 && ended_ms >= started_ms) ? ended_ms - started_ms : -1;
+            const long long compared_cells =
+                static_cast<long long>(matrix_n) *
+                (matrix_n > 1 ? matrix_n - 1 : 0);
+            json += diag_analysis_json(na_cells, compared_cells, matrix_n, ran,
+                                       elapsed_for_analysis, quality_flags);
+        }
+        json += ",\"extra\":";
+        json += diag_extra_json();
+        json += ",\"matrix\":[";
         for (int row = 0; row < matrix_n; ++row) {
             if (row != 0) {
                 json += ",";
@@ -7590,7 +9092,7 @@ napi_value DiagReport(napi_env env, napi_callback_info) {
                 const std::size_t cell_index =
                     static_cast<std::size_t>(row) * matrix_n + column;
                 json += cell_index < matrix.size()
-                            ? diag_json_float(matrix[cell_index])
+                            ? diag_json_ns(matrix[cell_index])
                             : std::string("null");
             }
             json += "]";

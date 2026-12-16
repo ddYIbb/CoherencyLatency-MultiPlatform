@@ -1,4 +1,4 @@
-// CoherencyLatency 1.2.0 - host-side layout self-test (no AppKit required).
+// CoherencyLatency - host-side layout self-test (no AppKit required).
 //
 // GUI_SPEC.md v3 section 1 keeps the whole window geometry in a pure function
 // (cl_layout::Compute) precisely so it can be checked on a machine that cannot
@@ -179,7 +179,8 @@ std::vector<std::string> DeviceInfoRows(int logical, int threads, bool hasSmt) {
     }
     const std::string tail =
         hasSmt
-            ? "\xEF\xBC\x9B\xE5\x90\x8C\xE6\xA0\xB8\xE4\xB8\xA4\xE4\xB8\xAA\xE7\xBA\xBF\xE7\xA8\x8B\xE4\xB9\x8B\xE9\x97\xB4\xE7\x9A\x84\xE5\xBB\xB6\xE8\xBF\x9F\xE9\x80\x9A\xE5\xB8\xB8\xE7\xBA\xA6 30 ns"
+            ? "\xEF\xBC\x9B\xE5\x90\x8C\xE6\xA0\xB8\xE4\xB8\xA4\xE4\xB8\xAA\xE7\xBA\xBF\xE7\xA8\x8B\xE4\xB9\x8B\xE9\x97\xB4\xE7\x9A\x84\xE5\xBB\xB6\xE8\xBF\x9F\xE9\x80\x9A\xE5\xB8\xB8\xE7\xBA\xA6 25 ns\xEF\xBC\x88"
+            "22\xE2\x80\x93" "28 ns\xEF\xBC\x89"
             : "\xEF\xBC\x9B\xE8\xB7\xA8\xE6\xA0\xB8\xE7\xBA\xBF\xE7\xA8\x8B\xE5\xBB\xB6\xE8\xBF\x9F\xE9\x80\x9A\xE5\xB8\xB8\xE5\x9C\xA8 30\xE2\x80\x93"
               "120 ns";
     rows.push_back("\xE6\xB5\x8B\xE9\x87\x8F\xE5\xAF\xB9\xE8\xB1\xA1\xEF\xBC\x9A" +
@@ -216,7 +217,7 @@ cl_layout::Metrics MakeMetrics(double width, double height, int threads,
     m.headerH = TextHeight(kHeader, lineFactor);
 
     m.titleW = TextWidth("CoherencyLatency", kTitle) + 2.0;
-    m.versionW = TextWidth("1.2.0", kVersion) + 2.0;
+    m.versionW = TextWidth("1.0", kVersion) + 2.0;
     m.lowLabelW = TextWidth("\xE4\xBD\x8E", kLegend);
     m.highLabelW = TextWidth("\xE9\xAB\x98", kLegend);
     m.matrixLabelW =
@@ -330,6 +331,13 @@ void RunScenario(const Scenario& scenario, bool verbose) {
     const int problems = cl_layout::Validate(metrics, layout, true);
     Check(problems == 0, "Validate() reports no structural problem");
 
+    // The product name must never be squeezed below the width AppKit measured
+    // for it: a narrower frame is drawn as "CoherencyLaten..." by the field cell.
+    Check(layout.title.width + 0.01 >= metrics.titleW,
+          "the title frame is at least as wide as the measured product name");
+    Check(layout.title.MaxX() + 1.0 <= layout.version.x + 0.01,
+          "the title and the version label do not touch");
+
     // The grid never leaves its document view: this is the "never clip the last
     // column" guarantee, expressed numerically.
     Check(layout.matrixDoc.width + 0.01 >= layout.gridWidth,
@@ -380,10 +388,13 @@ void CheckLockedDesign() {
     std::printf("\n[locked design: portrait, no selector]\n");
     Check(cl_layout::kDefaultHeight > cl_layout::kDefaultWidth,
           "default content size is portrait (height > width)");
-    CheckClose(cl_layout::kDefaultWidth, 600.0, 0.01, "default width is 600 pt");
-    CheckClose(cl_layout::kDefaultHeight, 880.0, 0.01, "default height is 880 pt");
-    CheckClose(cl_layout::kMinWidth, 520.0, 0.01, "minimum width is 520 pt");
-    CheckClose(cl_layout::kMinHeight, 760.0, 0.01, "minimum height is 760 pt");
+    CheckClose(cl_layout::kDefaultWidth, 560.0, 0.01, "default width is 560 pt");
+    CheckClose(cl_layout::kDefaultHeight, 640.0, 0.01, "default height is 640 pt");
+    CheckClose(cl_layout::kMinWidth, 440.0, 0.01, "minimum width is 440 pt");
+    CheckClose(cl_layout::kMinHeight, 520.0, 0.01, "minimum height is 520 pt");
+    // 720p-class screens: content + title bar must stay inside 720/768 px.
+    Check(cl_layout::kDefaultHeight + 30.0 <= 720.0,
+          "default window fits a 1280x720 screen (content + title bar)");
 
     // No thread selector: the information rows occupy the full card width for
     // every window size, so nothing is reserved for a popup on the right.
@@ -563,7 +574,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::printf("CoherencyLatency 1.2.0 - macOS layout self-test (no AppKit)\n");
+    std::printf("CoherencyLatency - macOS layout self-test (no AppKit)\n");
     std::printf("default %.0fx%.0f pt (portrait), minimum %.0fx%.0f pt, no thread selector\n",
                 cl_layout::kDefaultWidth, cl_layout::kDefaultHeight,
                 cl_layout::kMinWidth, cl_layout::kMinHeight);

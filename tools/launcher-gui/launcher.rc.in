@@ -9,8 +9,8 @@ IDR_ARM64 RCDATA "@PAYLOAD_ARM64@"
 IDI_APPICON ICON "@ICON_PATH@"
 
 1 VERSIONINFO
-FILEVERSION 1,2,0,0
-PRODUCTVERSION 1,2,0,0
+FILEVERSION 1,1,1216,0
+PRODUCTVERSION 1,1,1216,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "CoherencyLatency-MultiPlatform"
             VALUE "FileDescription", "CoherencyLatency \u7f13\u5b58\u4e00\u81f4\u6027\u5ef6\u8fdf\u6d4b\u8bd5"
-            VALUE "FileVersion", "1.2.0"
+            VALUE "FileVersion", "1.1.1216"
             VALUE "InternalName", "CoherencyLatency"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "CoherencyLatency.exe"
             VALUE "ProductName", "CoherencyLatency"
-            VALUE "ProductVersion", "1.2.0"
+            VALUE "ProductVersion", "1.1.1216"
         END
     END
     BLOCK "VarFileInfo"

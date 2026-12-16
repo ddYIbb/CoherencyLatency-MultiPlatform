@@ -68,7 +68,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.0";
+constexpr const char* kVersion = "1.1.1216";
 constexpr int kBarWidth = 60;
 
 // Apple Silicon cache lines are commonly 128 bytes; keep this a compile-time
@@ -707,14 +707,24 @@ PairOutcome run_pair(int processor1, int processor2, int qos1, int qos2,
     // directions of every pair summed to a constant 47 ns).  Two
     // unsynchronised clocks cannot recover a one-way delay, so x86 keeps the
     // round-trip sample, whose two ends are timed by one clock.
+    // Per-hand-off stamps are disabled.  Every stamp is read inside the
+    // per-hand-off timing window, so the read's own cost is charged to the
+    // hand-off it is meant to measure.  On Kirin 9000SL a single cntvct_el0
+    // read costs ~38 ns and lifted the same-core cell from ~24 ns to ~67 ns
+    // (E3 experiment, 2026-12-05, see gh_work/e3_smt_artifact.md).  Apple's
+    // 24 MHz counter is already rejected by the ns_per_tick > 10 guard below,
+    // yet its reads are still paid for on every hand-off.  With this gate
+    // closed, forward_ns stays NaN and every cell falls back to the round-trip
+    // window sample (the cell_ns ternary in run_matrix).
+    constexpr bool kPerHandoffStamps = false;
     constexpr bool kStampSharesOneTimeBase =
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
         false;
 #else
         true;
 #endif
-    const bool use_stamps = kStampSharesOneTimeBase && iterations >= 8 &&
-                            iterations <= (1ULL << 22);
+    const bool use_stamps = kPerHandoffStamps && kStampSharesOneTimeBase &&
+                            iterations >= 8 && iterations <= (1ULL << 22);
     std::vector<std::uint64_t> stamps1;
     std::vector<std::uint64_t> stamps2;
     if (use_stamps) {

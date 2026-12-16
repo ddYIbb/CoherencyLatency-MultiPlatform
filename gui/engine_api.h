@@ -42,6 +42,10 @@ typedef struct ClCpuInfo {
     /* Physical core id for every logical slot, -1 when unknown.  Slots that
        share a value are SMT siblings of the same physical core. */
     int slot_core[CL_MAX_SLOTS];
+    /* Apple Silicon perf tiers, fastest first (2 on current SoCs; 3+ on
+       future multi-tier designs).  perf_level0/1 mirror tier[0]/tier[1]. */
+    int perf_tier_count;
+    int perf_tier[8];
 } ClCpuInfo;
 
 typedef struct ClRunConfig {

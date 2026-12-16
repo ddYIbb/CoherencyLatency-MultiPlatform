@@ -1,4 +1,4 @@
-// CoherencyLatency 1.2.0 - shared GUI geometry (GUI_SPEC.md v3 section 1).
+// CoherencyLatency - shared GUI geometry (GUI_SPEC.md v3 section 1).
 //
 // This header is deliberately free of AppKit.  main.mm measures text with
 // AppKit and hands the numbers to cl_layout::Compute(); layout_selftest.cpp
@@ -58,6 +58,9 @@ constexpr double kHeaderRowGap = 2.0;        // header row -> grid viewport
 constexpr double kMatrixTitleGap = 3.0;      // title row -> grid
 constexpr double kGridBottomGap = 3.0;       // grid -> legend row
 constexpr double kCountWidth = 64.0;         // "56/56" label on the right
+// Minimum gap between the product name and the version label in the header.
+// The title takes whatever is left, so a short label can never truncate it.
+constexpr double kTitleVersionGap = 12.0;
 constexpr double kLegendRowHeight = 14.0;
 constexpr double kLegendBarWidth = 110.0;
 constexpr double kLegendBarHeight = 7.0;
@@ -299,7 +302,13 @@ inline Layout Compute(const Metrics& in) {
     // 1. Header: the product name with the version flush right, and the subtitle
     //    on its own line underneath (a portrait window is too narrow to set the
     //    subtitle beside the title without crowding it).
-    out.title = Rect{kMargin, kMargin, in.titleW, in.titleH};
+    // The title owns every point the version label does not need.  Sizing it to
+    // the measured string alone left it a hair too narrow on macOS, where the
+    // field cell insets the text, and AppKit drew "CoherencyLaten..." with a
+    // trailing ellipsis.  A full-width rect cannot truncate a name that fits.
+    const double titleAvailable =
+        std::max(in.titleW, in.width - 2.0 * kMargin - in.versionW - kTitleVersionGap);
+    out.title = Rect{kMargin, kMargin, titleAvailable, in.titleH};
     out.version = Rect{in.width - kMargin - in.versionW,
                        kMargin + in.titleH - in.versionH - 4.0, in.versionW,
                        in.versionH};

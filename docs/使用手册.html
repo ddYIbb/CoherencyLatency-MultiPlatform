@@ -23,11 +23,11 @@
 </head>
 <body>
 <h1>CoherencyLatency macOS 使用手册</h1>
-<p><strong>版本：</strong> 1.0（Release v1.0.0，基于 CapFrameX MicroBenchX 1.0.5）   <strong>适用平台：</strong> Intel（x86_64）Mac：macOS 10.7 Lion 或更高；Apple Silicon（arm64）Mac：macOS 11.0 或更高。主程序为 Universal 2 单文件。</p>
+<p><strong>版本：</strong> 1.1.1216（Release v1.1.1216，基于 CapFrameX MicroBenchX 1.0.5）   <strong>适用平台：</strong> Intel（x86_64）Mac：macOS 10.7 Lion 或更高；Apple Silicon（arm64）Mac：macOS 11.0 或更高。主程序为 Universal 2 单文件。</p>
 <blockquote><p><strong>重要限制</strong>：macOS 不提供硬性 CPU 绑定。本工具<strong>不能保证</strong>测量“指定 core i ↔ core j”的核间延迟；矩阵中的 <code>i</code>/<code>j</code> 只是逻辑槽位，不是物理核心编号，也不保证线程落在指定的 P 核或 E 核上。程序只能向调度器提交 QoS 提示（尽力而为），调度器仍可能迁移线程。若要测量严格的核心对延迟，请使用 Windows 版（支持硬性绑核），或在 Linux 上使用支持 <code>taskset</code>/<code>sched_setaffinity</code> 的环境。</p></blockquote>
 <h2>1. 文件夹内容</h2>
-<pre><code>CoherencyLatency-macOS-v1.0.0/
-├── CoherencyLatency      主程序（Universal 2：x86_64 + arm64，157,520 字节）
+<pre><code>CoherencyLatency-macOS-v1.1.1216/
+├── CoherencyLatency      主程序（Universal 2：x86_64 + arm64，140,944 字节）
 ├── 使用手册.md / .html / .pdf
 ├── LICENSE
 └── SHA256SUMS</code></pre>
@@ -36,11 +36,11 @@
 <h2>2. 首次运行</h2>
 <h3>2.1 放到本地目录</h3>
 <p>建议先把整个文件夹复制到“应用程序”或“下载”之外的位置，例如：</p>
-<pre><code>~/Applications/CoherencyLatency-macOS-v1.0.0</code></pre>
+<pre><code>~/Applications/CoherencyLatency-macOS-v1.1.1216</code></pre>
 <p>不要直接在 ZIP 压缩包里运行。</p>
 <h3>2.2 解除权限和隔离</h3>
 <p>打开“终端”，进入文件夹：</p>
-<pre><code>cd ~/Applications/CoherencyLatency-macOS-v1.0.0
+<pre><code>cd ~/Applications/CoherencyLatency-macOS-v1.1.1216
 chmod +x CoherencyLatency
 xattr -dr com.apple.quarantine .</code></pre>
 <p>如果 macOS 仍提示“无法打开，因为无法验证开发者”：</p>
@@ -48,10 +48,10 @@ xattr -dr com.apple.quarantine .</code></pre>
 <pre><code>codesign --force --deep --sign - CoherencyLatency</code></pre>
 <h3>2.3 先检查程序</h3>
 <pre><code>./CoherencyLatency --list</code></pre>
-<p>应看到 <code>CoherencyLatency 1.0</code> 和 CPU 信息。<code>--list</code> 不会运行测试。</p>
+<p>应看到 <code>CoherencyLatency 1.1.1216</code> 和 CPU 信息。<code>--list</code> 不会运行测试。</p>
 <h2>3. 启动方式</h2>
 <p>单文件版直接从「终端」运行即可；下文的命令行示例适用于所有测试方式。</p>
-<blockquote><p>标准测试在核心数较多的 Mac 上会运行很久。1.0 起整轮采样会完整执行两遍（见 4.7、8.1），耗时约为单遍的 2 倍。第一次使用建议先运行下面的“快速测试”。</p></blockquote>
+<blockquote><p>标准测试在核心数较多的 Mac 上会运行很久。1.1.1216 起整轮采样会完整执行两遍（见 4.7、8.1），耗时约为单遍的 2 倍。第一次使用建议先运行下面的“快速测试”。</p></blockquote>
 <h2>4. 命令行使用</h2>
 <h3>4.1 查看 CPU</h3>
 <pre><code>./CoherencyLatency --list</code></pre>
@@ -60,7 +60,7 @@ xattr -dr com.apple.quarantine .</code></pre>
 <p>只使用 2 个逻辑槽位，适合先确认程序能运行和观察大致延迟。</p>
 <h3>4.3 标准测试</h3>
 <pre><code>./CoherencyLatency --yes</code></pre>
-<p>默认参数是每个线程 1,000,000 次操作、每个核心对 10 runs。1.0 起整轮矩阵会完整跑两遍并逐格取较小值，所以默认测试的耗时大约是同等单遍采样的 2 倍；核心数越多，耗时增长越快。可以随时按 <code>Ctrl+C</code> 停止。</p>
+<p>默认参数是每个线程 1,000,000 次操作、每个核心对 10 runs。1.1.1216 起整轮矩阵会完整跑两遍并逐格取较小值，所以默认测试的耗时大约是同等单遍采样的 2 倍；核心数越多，耗时增长越快。可以随时按 <code>Ctrl+C</code> 停止。</p>
 <h3>4.4 owned 模式</h3>
 <pre><code>./CoherencyLatency --yes --mode owned --cpus 2 --iterations 100000 --runs 3</code></pre>
 <p><code>bounce</code> 模式让两个线程竞争同一条 cache line；<code>owned</code> 模式让两个线程各自写自己的 cache line，再读取对方的 line。两种模式都会完整执行两遍采样。</p>
@@ -71,15 +71,15 @@ xattr -dr com.apple.quarantine .</code></pre>
 <h3>4.6 兼容原版位置参数</h3>
 <pre><code>./CoherencyLatency 1000000 bounce
 ./CoherencyLatency 1000000 owned</code></pre>
-<h3>4.7 双遍测量（1.0 起）</h3>
-<p>1.0 的稳定性机制是“双遍测量、逐格取较小值”：整个矩阵完整跑两遍，每一遍都是完整采样（按 <code>--iterations</code> 与 <code>--runs</code> 跑满所有核心对），两遍各自独立采样，然后逐格取两遍中较小的读数作为最终结果。</p>
+<h3>4.7 双遍测量（1.1.1216 起）</h3>
+<p>1.1.1216 的稳定性机制是“双遍测量、逐格取较小值”：整个矩阵完整跑两遍，每一遍都是完整采样（按 <code>--iterations</code> 与 <code>--runs</code> 跑满所有核心对），两遍各自独立采样，然后逐格取两遍中较小的读数作为最终结果。</p>
 <ul><li>单格结果是两次独立测量中较快的那次，不是两次的平均。</li><li>总耗时约为单遍的 2 倍；两遍都使用同样的 <code>--iterations</code> 与 <code>--runs</code>，因此耗时随 <code>--runs</code> 近似成比例增长，减小 <code>--runs</code> 会同时缩短两遍的时间（具体数字见 8.1）。</li><li>逐格离散度明显下降（32 线程 992 格，多次重复实测）：</li></ul>
-<table><thead><tr><th>指标</th><th>之前（单遍）</th><th>1.0（双遍）</th></tr></thead><tbody>
+<table><thead><tr><th>指标</th><th>之前（单遍）</th><th>1.1.1216（双遍）</th></tr></thead><tbody>
 <tr><td>逐格相对离散度中位数</td><td>约 7.0%</td><td>约 3.9%</td></tr>
 <tr><td>离散度 &gt; 20% 的格子</td><td>17.1%</td><td>9.4%</td></tr>
 <tr><td>最差的格子</td><td>938%</td><td>139%</td></tr>
 </tbody></table>
-<ul><li>副作用：逐格取小会让数值整体略降（中位数约 −1.9%、均值约 −4.9%），因此 1.0 的数据与 0.4 Beta 之前的数据不完全可比。</li></ul>
+<ul><li>副作用：逐格取小会让数值整体略降（中位数约 −1.9%、均值约 −4.9%），因此 1.1.1216 的数据与 0.4 Beta 之前的数据不完全可比。</li></ul>
 <h2>5. 输出格式</h2>
 <h3>5.1 终端显示</h3>
 <p>终端输出是逗号分隔的矩阵，对角线为 <code>x</code>：</p>
@@ -103,18 +103,18 @@ xattr -dr com.apple.quarantine .</code></pre>
 <tr><td><code>--no-affinity</code></td><td>关闭 best-effort affinity/QoS 设置；关闭后线程完全交给调度器</td></tr>
 <tr><td><code>--list</code></td><td>打印 CPU 信息后退出</td></tr>
 <tr><td><code>-h, --help</code></td><td>显示帮助</td></tr>
-<tr><td><code>--version</code></td><td>显示版本（当前为 1.0）</td></tr>
+<tr><td><code>--version</code></td><td>显示版本（当前为 1.1.1216）</td></tr>
 </tbody></table>
 <h2>7. 结果解读与限制</h2>
-<ul><li>本移植测量的是两个线程之间的 <strong>cache-line 一致性延迟样本</strong>，不是严格的核心对拓扑矩阵。</li><li>矩阵的行列号只是逻辑槽位，不能解释为“物理 Core 0 到 Core 1”的延迟。</li><li>macOS 上程序只能做 QoS 提示（尽力而为），不是硬绑定；调度器仍可能迁移线程，尤其是 P 核与 E 核之间，同一台 Mac 上不同次运行也可能有差异。<code>--no-affinity</code> 可关闭这层提示。</li><li>计时分辨率护栏：ARM 平台（Apple Silicon）上，如果本地定时器每跳超过 10 ns，程序只保留测量窗口内的实测值、不做两个方向的聚合，避免用低分辨率定时器把相邻核对的延迟算错。Intel Mac（x86_64）上不做方向拆分：RDTSC 每核独立、固件不保证同步，单元格取「一次往返 / 2」，上下三角测的是同一个往返量、差异仅为独立测量噪声。</li><li>每对的统计量是“最快的一次传递”（峰值基准），不是平均值；双遍是“两遍各自峰值中取更快的那个”。</li><li>1.0 的双遍取小会让数值整体略降（中位数约 −1.9%、均值约 −4.9%），与 0.4 Beta 之前的数据不完全可比；跨版本对比请保持同一版本、同一台机器、同一组参数。</li><li>不要直接把 macOS 的数值和 Windows 数值比较；平台和调度模型不同。</li><li>想获得相对稳定的对比：连接电源、关闭其他应用、避免热降频，并固定 <code>--cpus</code>、<code>--runs</code>、<code>--iterations</code>（以及是否使用 <code>--perf-only</code>）的组合。</li><li>macOS 版不会输出 <code>N/A</code>：系统没有硬绑定，程序无法验证线程落在哪个核心，所以只如实给出实测值。Windows 版会在绑核失败时写 <code>N/A</code>，两边的输出不能混用同一套判读规则。</li></ul>
+<ul><li>本移植测量的是两个线程之间的 <strong>cache-line 一致性延迟样本</strong>，不是严格的核心对拓扑矩阵。</li><li>矩阵的行列号只是逻辑槽位，不能解释为“物理 Core 0 到 Core 1”的延迟。</li><li>macOS 上程序只能做 QoS 提示（尽力而为），不是硬绑定；调度器仍可能迁移线程，尤其是 P 核与 E 核之间，同一台 Mac 上不同次运行也可能有差异。<code>--no-affinity</code> 可关闭这层提示。</li><li>计时分辨率护栏：ARM 平台（Apple Silicon）上，如果本地定时器每跳超过 10 ns，程序只保留测量窗口内的实测值、不做两个方向的聚合，避免用低分辨率定时器把相邻核对的延迟算错。Intel Mac（x86_64）上不做方向拆分：RDTSC 每核独立、固件不保证同步，单元格取「一次往返 / 2」，上下三角测的是同一个往返量、差异仅为独立测量噪声。</li><li>每对的统计量是“最快的一次传递”（峰值基准），不是平均值；双遍是“两遍各自峰值中取更快的那个”。</li><li>1.1.1216 的双遍取小会让数值整体略降（中位数约 −1.9%、均值约 −4.9%），与 0.4 Beta 之前的数据不完全可比；跨版本对比请保持同一版本、同一台机器、同一组参数。</li><li>不要直接把 macOS 的数值和 Windows 数值比较；平台和调度模型不同。</li><li>想获得相对稳定的对比：连接电源、关闭其他应用、避免热降频，并固定 <code>--cpus</code>、<code>--runs</code>、<code>--iterations</code>（以及是否使用 <code>--perf-only</code>）的组合。</li><li>macOS 版不会输出 <code>N/A</code>：系统没有硬绑定，程序无法验证线程落在哪个核心，所以只如实给出实测值。Windows 版会在绑核失败时写 <code>N/A</code>，两边的输出不能混用同一套判读规则。</li></ul>
 <h2>8. 性能与内存</h2>
 <p>在保持命令行参数、采样次数、统计口径和输出格式不变的前提下，实现上做了以下处理：</p>
 <ul><li><strong>线程只创建一次</strong>：每个核心对只创建两个工作线程，用逐轮的启动闸门复用它们跑完所有 run 和两遍采样；线程创建和销毁的开销不进入测量窗口，run 越多收益越明显。</li><li><strong>计时改成整数高精度时钟</strong>：macOS 用 <code>mach_absolute_time</code>，换算全程整数运算；不再使用毫秒精度的 <code>ftime</code>，短测试的时间分辨率不再受 1 ms 限制。</li><li><strong>矩阵内存由 O(n² × runs) 降到 O(n²)</strong>：每得到一个样本就与当前最小值比较并保留较小者，只保留最终的 n × n 最小延迟矩阵，不再保存每个核心对、每次 run 的原始样本。以 32 个逻辑槽位为例，矩阵固定为 4 KB（32 × 32 × 4 字节），并且不随 <code>--runs</code> 或测量遍数增长。</li><li><strong>没有堆分配</strong>：采样用的 cache-line 单元改为栈上对象，<code>bounce</code> 和 <code>owned</code> 两种模式都不再使用 <code>new</code>/<code>make_unique</code>，整个程序没有显式的动态内存分配。</li><li><strong>进度条更跟手</strong>：每完成一个核心对就重绘一次，不会跑完一整行才刷新（核心多时不会长时间停在 <code>[&amp;gt;] 0 %</code>）。一次重绘只是一行定长输出，开销远小于单个核心对的测量时间。</li><li><strong>输出完全不变</strong>：CSV 的列顺序、对角线 <code>x</code>、6 位有效数字精度与原版一致；双遍只改变保留哪个值，不改变格式。</li></ul>
 <h3>8.1 耗时</h3>
-<p>双遍测量是 1.0 的主要代价，整轮耗时约为单遍的 2 倍：</p>
+<p>双遍测量是 1.1.1216 的主要代价，整轮耗时约为单遍的 2 倍：</p>
 <ul><li>32 线程（992 格）、1,000,000 次迭代 × 3 轮的采样量下，单遍全矩阵约 6.6 分钟，双遍约 13.2 分钟。</li><li>命令行版的采样量由 <code>--iterations</code> 和 <code>--runs</code> 决定（<code>--runs</code> 默认 10），两遍都按这一采样量执行，所以总耗时随 <code>--runs</code> 近似成比例增长，机器不同会有差异。</li><li>内存不随遍数或 <code>--runs</code> 增长：矩阵始终只有 n × n 个最小值（32 槽位为 4 KB），程序常驻内存只有几 MB，长时间测试也不会持续增长。</li><li>测试过程中随时可以按 <code>Ctrl+C</code> 停止；减小 <code>--cpus</code>、<code>--runs</code> 或 <code>--iterations</code> 会直接缩短耗时。</li></ul>
 <h3>8.2 数值口径</h3>
-<ul><li>每个核心对的统计量是“最快的一次传递”（峰值基准），不是平均值；双遍是在两遍各自的峰值中取更快的那个，因此不会把两遍的结果平均。</li><li>由于取小，1.0 的数值整体比 0.4 Beta 之前略低（中位数约 −1.9%、均值约 −4.9%），与旧数据不完全可比；对比时请使用同一版本。</li><li>与原版 MicroBenchX 1.0.5 的差异主要来自统计口径（本程序每对取全部 run 的最小值，原版取最后一轮 run 的结果）和计时精度（<code>mach_absolute_time</code> 纳秒级，而不是毫秒级 <code>ftime</code>），属于个位数纳秒级的噪声与漂移范围；跨程序逐格对比应以数纳秒容差看待，1.0 的双遍取小还会在此基础上整体略降。</li></ul>
+<ul><li>每个核心对的统计量是“最快的一次传递”（峰值基准），不是平均值；双遍是在两遍各自的峰值中取更快的那个，因此不会把两遍的结果平均。</li><li>由于取小，1.1.1216 的数值整体比 0.4 Beta 之前略低（中位数约 −1.9%、均值约 −4.9%），与旧数据不完全可比；对比时请使用同一版本。</li><li>与原版 MicroBenchX 1.0.5 的差异主要来自统计口径（本程序每对取全部 run 的最小值，原版取最后一轮 run 的结果）和计时精度（<code>mach_absolute_time</code> 纳秒级，而不是毫秒级 <code>ftime</code>），属于个位数纳秒级的噪声与漂移范围；跨程序逐格对比应以数纳秒容差看待，1.1.1216 的双遍取小还会在此基础上整体略降。</li></ul>
 <h2>9. 常见问题</h2>
 <h3>提示“Permission denied”</h3>
 <pre><code>chmod +x CoherencyLatency</code></pre>
@@ -128,19 +128,24 @@ xattr -dr com.apple.quarantine .</code></pre>
 <h3>测试运行太久</h3>
 <p>按 <code>Ctrl+C</code> 停止，改用：</p>
 <pre><code>./CoherencyLatency --yes --cpus 2 --iterations 100000 --runs 3</code></pre>
-<p>1.0 起默认测试会跑两遍，耗时约为单遍的 2 倍（见 8.1）；把 <code>--runs</code> 或 <code>--cpus</code> 调小可以直接缩短。</p>
+<p>1.1.1216 起默认测试会跑两遍，耗时约为单遍的 2 倍（见 8.1）；把 <code>--runs</code> 或 <code>--cpus</code> 调小可以直接缩短。</p>
 <h3>数值比以前的版本低</h3>
-<p>1.0 采用双遍取小，逐格数值会整体略降（中位数约 −1.9%、均值约 −4.9%），同时逐格离散度明显下降。这是机制变化，不是测量失败。要和旧数据对比，请用同一版本、同一台机器、同一组参数重新测量。</p>
+<p>1.1.1216 采用双遍取小，逐格数值会整体略降（中位数约 −1.9%、均值约 −4.9%），同时逐格离散度明显下降。这是机制变化，不是测量失败。要和旧数据对比，请用同一版本、同一台机器、同一组参数重新测量。</p>
 <h3>Apple Silicon 上的计时分辨率</h3>
 <p>ARM 平台的计时分辨率护栏会在本地定时器每跳超过 10 ns 时跳过方向聚合、只保留窗口内的实测值（见第 7 节）。该格子仍然是有效实测值，不会写成 <code>N/A</code>。</p>
 <p>Intel Mac（x86_64）上不做方向拆分：RDTSC 是每核独立的计数器，固件不保证各核同步，两核各读自己的时钟无法还原单程延迟，所以单元格取「一次往返 / 2」，矩阵上下三角测的是同一个往返量、差异仅为独立测量噪声。</p>
 <h3>想确认文件没有损坏</h3>
 <pre><code>shasum -a 256 CoherencyLatency</code></pre>
-<p>把输出与同目录 <code>SHA256SUMS</code> 中的值比较。主程序（Universal 2 单文件）为 157,520 字节，如果主程序大小明显不符，说明下载或解压不完整。发布页另附 <code>SHA256SUMS.txt</code>。</p>
+<p>把输出与同目录 <code>SHA256SUMS</code> 中的值比较。主程序（Universal 2 单文件）为 140,944 字节，如果主程序大小明显不符，说明下载或解压不完整。发布页另附 <code>SHA256SUMS.txt</code>。</p>
 <h2>10. 卸载</h2>
 <p>直接删除整个文件夹即可。程序不会写入系统目录，也不会安装后台服务；CSV 文件默认写在当前运行目录。</p>
 <h2>11. 源码与构建</h2>
-<ul><li>仓库：https://github.com/ddYIbb/CoherencyLatency-MultiPlatform（MIT 许可，基于 CapFrameX MicroBenchX 1.0.5）</li><li>发布页（各平台安装包与 <code>SHA256SUMS.txt</code>）：https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.0.0</li></ul>
+<ul><li>仓库：https://github.com/ddYIbb/CoherencyLatency-MultiPlatform（MIT 许可，基于 CapFrameX MicroBenchX 1.0.5）</li><li>发布页（各平台安装包与 <code>SHA256SUMS.txt</code>）：https://github.com/ddYIbb/CoherencyLatency-MultiPlatform/releases/tag/v1.1.1216</li></ul>
 <p>源码、CMake 构建文件和开发说明在单独的源码包中。需要用 Xcode Command Line Tools 构建时，参见源码包里的 <code>README.md</code>。</p>
+<h2>问题反馈与支持</h2>
+<p><strong>① 入口</strong>：命令行版没有应用内反馈入口，也没有诊断报告；反馈时请按下面的清单把 CSV 与终端输出发邮件。</p>
+<p><strong>② 提交清单</strong>：先完整跑完一轮（1.1.1216 默认跑两遍）；用 <code>./CoherencyLatency --csv result.csv</code> 指定输出路径（不指定时写入当前目录的 <code>core_latencies_YYYYMMDD_HHMMSS.csv</code>），也可以把终端打印的矩阵另存为文本；把文件连同设备型号 / 系统版本（<code>sw_vers</code>）/ 程序版本（<code>./CoherencyLatency --version</code>）/ 问题现象 / 复现步骤一起发到 ddyibb@163.com，主题建议 <code>[CoherencyLatency] 设备型号 + 问题简述</code>。</p>
+<p><strong>③ 处理流程</strong>：收到后先核对矩阵是否完整（行列数与线程数是否对得上、哪些格是 N/A、耗时是否异常），再按绑核 / 预算 / 时钟 / 截断四类分流，然后回信给结论；需要复测时会说明要改的参数。macOS 不做硬性绑核，矩阵下标是逻辑槽位，我们会据此判断哪些差异来自调度。时限：4 小时内首响、24 小时内给结论、48 小时内给根因或下一步方案。</p>
+<p><strong>④ 隐私</strong>：程序不联网、不上传，CSV 只写在你用 <code>--csv</code> 指定的路径，不指定时写在当前工作目录。</p>
 </body>
 </html>

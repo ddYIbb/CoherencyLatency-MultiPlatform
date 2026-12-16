@@ -27,7 +27,20 @@ BUILD_TOOLS = os.path.join(SDK, "build-tools", "31.0.0")
 ANDROID_JAR = os.path.join(SDK, "platforms", "android-31", "android.jar")
 
 PACKAGE = "com.ddyibb.coherencylatency"
-APK_NAME = "CoherencyLatency-Android-UI-v1.3.0.apk"
+# CL_APK_NAME / CL_VERSION_CODE / CL_VERSION_NAME / CL_MANIFEST / CL_OUT_DIR let
+# the same pipeline emit the shipping APK and the on-device diagnostic build.
+APK_NAME = os.environ.get("CL_APK_NAME", "CoherencyLatency-Android-UI-v1.0.0.apk")
+VERSION_CODE = os.environ.get("CL_VERSION_CODE", "10")
+VERSION_NAME = os.environ.get("CL_VERSION_NAME", "1.1.1216")
+MANIFEST = os.environ.get("CL_MANIFEST", "AndroidManifest.xml")
+OUT_DIR = os.environ.get("CL_OUT_DIR", os.path.dirname(HERE))
+# CL_DIAG=1 builds the on-device diagnostic variant: it swaps in java-diag/'s
+# MainActivity/NativeBench (crash screen + stage markers) and adds
+# CrashActivity.  The shipping build never sees that directory, so the release
+# dex keeps exactly the classes it had before.
+DIAG = os.environ.get("CL_DIAG", "0") == "1"
+DIAG_DIR = os.path.join(HERE, "java-diag")
+DIAG_OVERRIDES = ("MainActivity.java", "NativeBench.java")
 
 BUILD = os.path.join(HERE, "build")
 RES_ZIP = os.path.join(BUILD, "res.zip")
@@ -54,16 +67,30 @@ STRIP = os.path.join(TOOLCHAIN, "bin", "llvm-strip.exe")
 PAGE_ALIGN_16K = ["-Wl,-z,max-page-size=16384"]
 
 ABIS = {
+    # 16 KB page alignment is applied to ALL four slices, not only the 64-bit
+    # ones: a 32-bit process on a 16 KB-page kernel maps the same PT_LOAD
+    # segments, and NDK r21e's clang 9 would otherwise emit p_align=0x1000.
+    # The flag is harmless on 4 KB-page devices (the loader simply maps at the
+    # larger granularity), so there is no compat trade-off for the 32-bit ABIs.
     "arm64-v8a": ("aarch64-linux-android21", PAGE_ALIGN_16K),
-    "armeabi-v7a": ("armv7a-linux-androideabi16", ["-latomic"]),
-    "x86": ("i686-linux-android16", ["-latomic"]),
+    "armeabi-v7a": ("armv7a-linux-androideabi16", ["-latomic"] + PAGE_ALIGN_16K),
+    "x86": ("i686-linux-android16", ["-latomic"] + PAGE_ALIGN_16K),
     "x86_64": ("x86_64-linux-android21", PAGE_ALIGN_16K),
 }
 
 MIN_SDK = 16
 
+# clbench_jni.cpp calls __android_log_print(), which lives in liblog.  A
+# shared object is allowed to keep that symbol undefined, so without -llog the
+# link succeeds and every device then fails at load time with
+#   UnsatisfiedLinkError: dlopen failed: cannot locate symbol
+#   "__android_log_print" referenced by .../libclbench.so
+# liblog is not in DT_NEEDED, and since Android 7 the app namespace no longer
+# resolves it implicitly.  -llog adds the DT_NEEDED entry; --no-undefined makes
+# any future omission a build error instead of a runtime crash.
 NATIVE_FLAGS = ["-shared", "-fPIC", "-O3", "-std=c++17", "-Wall", "-Wextra",
-                "-static-libstdc++"]
+                "-static-libstdc++", "-Wl,--no-undefined"]
+NATIVE_LIBS = ["-llog"]
 
 
 def log(message):
@@ -98,7 +125,7 @@ def build_native():
         os.makedirs(output_dir, exist_ok=True)
         output = os.path.join(output_dir, "libclbench.so")
         run([CLANG, "--target=" + target, "--sysroot=" + SYSROOT] + NATIVE_FLAGS +
-            extra + ["-o", output, source])
+            extra + ["-o", output, source] + NATIVE_LIBS)
         run([STRIP, "--strip-unneeded", output])
 
 
@@ -121,10 +148,10 @@ def build_resources():
         shutil.rmtree(GEN_DIR)
     os.makedirs(GEN_DIR)
     run([os.path.join(BUILD_TOOLS, "aapt2.exe"), "link", "-o", "build/base.apk",
-         "-I", ANDROID_JAR, "--manifest", "AndroidManifest.xml",
+         "-I", ANDROID_JAR, "--manifest", MANIFEST,
          "--java", "build/gen", "--min-sdk-version", str(MIN_SDK),
-         "--target-sdk-version", "31", "--version-code", "6",
-         "--version-name", "1.3.0", "build/res.zip"],
+         "--target-sdk-version", "31", "--version-code", VERSION_CODE,
+         "--version-name", VERSION_NAME, "build/res.zip"],
         cwd=HERE)
 
 
@@ -133,7 +160,14 @@ def java_sources():
     for root, _dirs, files in os.walk(os.path.join(HERE, "java")):
         for name in files:
             if name.endswith(".java"):
+                if DIAG and name in DIAG_OVERRIDES:
+                    continue
                 sources.append(os.path.join(root, name))
+    if DIAG:
+        for root, _dirs, files in os.walk(DIAG_DIR):
+            for name in files:
+                if name.endswith(".java"):
+                    sources.append(os.path.join(root, name))
     for root, _dirs, files in os.walk(GEN_DIR):
         for name in files:
             if name.endswith(".java"):
@@ -142,7 +176,7 @@ def java_sources():
 
 
 def build_dex():
-    log("compiling Java sources")
+    log("compiling Java sources (%s)" % ("diagnostic" if DIAG else "shipping"))
     if os.path.isdir(CLASSES_DIR):
         shutil.rmtree(CLASSES_DIR)
     os.makedirs(CLASSES_DIR)
@@ -191,6 +225,49 @@ def package_apk():
     run([os.path.join(BUILD_TOOLS, "zipalign.exe"), "-f", "-p", "4",
          UNSIGNED_APK, ALIGNED_APK])
 
+    # Zip-entry alignment (-p N) only matters for STORED (uncompressed) entries
+    # that are mmap()ed in place: mmap needs the entry's file offset to be a
+    # multiple of the page size.  Every current build stores lib/*.so DEFLATED
+    # and the manifest keeps extractNativeLibs=true, so the loader always reads
+    # the *extracted* copies under /data/app and only the ELF p_align (16 KB,
+    # see PAGE_ALIGN_16K + check_apk.py's hard assertion) decides 16 KB-page
+    # compatibility.  -p 4 is therefore the correct alignment for the shipped
+    # entry layout; asking for -p 16384 would just inflate the APK.
+    #
+    # If a future build flips to extractNativeLibs=false / STORED .so, that
+    # must be paired with -p 16384.  Probe for it: zipalign -c -p 16384 skips
+    # uncompressed-entry alignment checks when there are no STORED entries, so
+    # it passes today and would fail the day a STORED .so is introduced.
+    check_16k_zip_alignment(ALIGNED_APK)
+
+
+def check_16k_zip_alignment(path):
+    """Guard for the day a lib/*.so is stored uncompressed.
+
+    A blanket `zipalign -c -p 16384` is NOT usable here: the APK has other
+    STORED entries (launcher pngs, resources.arsc) that only need 4-byte
+    alignment and would fail a 16 KB page check.  Only native libraries that
+    are STORED get mmap()ed straight out of the APK, so those (and only those)
+    must sit on a 16 KB boundary.  Today every lib/*.so is DEFLATED, so this
+    loop finds nothing and passes; flip to extractNativeLibs=false without
+    storing the .so on 16384-byte boundaries (and without bumping zipalign to
+    -p 16384) and the build fails here instead of producing an APK that dies
+    on a 16 KB-page device.
+    """
+    log("checking 16 KB zip alignment for uncompressed native libraries")
+    with zipfile.ZipFile(path) as apk:
+        checked = 0
+        for info in apk.infolist():
+            if info.filename.startswith("lib/") and info.filename.endswith(".so"):
+                if info.compress_type == 0:  # ZIP_STORED -> mmap()ed in place
+                    checked += 1
+                    if info.header_offset % 16384 != 0:
+                        raise SystemExit(
+                            "FAILED: %s is stored uncompressed at offset 0x%x, "
+                            "not 16 KB aligned" % (info.filename, info.header_offset))
+        log("%d STORED .so entries, %d compressed .so (page alignment not "
+            "required for the latter)" % (checked, 4 - checked))
+
 
 def ensure_keystore():
     if os.path.exists(KEYSTORE):
@@ -218,7 +295,7 @@ def sign_apk():
     run([os.path.join(BUILD_TOOLS, "apksigner.bat"), "verify", "--print-certs",
          SIGNED_APK], env=java_env())
 
-    final = os.path.join(os.path.dirname(HERE), APK_NAME)
+    final = os.path.join(OUT_DIR, APK_NAME)
     shutil.copyfile(SIGNED_APK, final)
     size = os.path.getsize(final)
     print("\nAPK: %s (%.1f KiB)" % (final, size / 1024.0))

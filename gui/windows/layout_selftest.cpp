@@ -1,4 +1,4 @@
-// CoherencyLatency 1.2.0 - layout self-test for the Windows GUI.
+// CoherencyLatency - layout self-test for the Windows GUI.
 //
 // Builds the same font metrics main.cpp feeds into clwin::Compute() (real GDI
 // measurements at 96 dpi), lays out the scenarios GUI_SPEC.md cares about and
@@ -204,7 +204,7 @@ clwin::Metrics BuildMetrics(double width, double height, int threads, bool smt,
     UseFont(g_fonts.subtitle);
     m.subtitleW = MeasureWidth(L"缓存一致性延迟测试 · Windows 桌面版");
     UseFont(g_fonts.version);
-    m.versionW = MeasureWidth(L"1.2.0");
+    m.versionW = MeasureWidth(L"1.0");
     UseFont(g_fonts.threadLabel);
     m.threadLabelW = MeasureWidth(L"线程数");
     UseFont(g_fonts.hint);

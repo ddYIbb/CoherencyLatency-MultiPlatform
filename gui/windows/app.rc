@@ -8,8 +8,8 @@ IDI_APPICON ICON "..\\..\\tools\\launcher-gui\\app.ico"
 LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,2,0,0
- PRODUCTVERSION 1,2,0,0
+ FILEVERSION 1,1,1216,0
+ PRODUCTVERSION 1,1,1216,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -21,13 +21,13 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "CoherencyLatency"
-            VALUE "FileDescription", "CoherencyLatency 1.2.0"
-            VALUE "FileVersion", "1.2.0.0"
+            VALUE "FileDescription", "CoherencyLatency 1.1.1216"
+            VALUE "FileVersion", "1.1.1216"
             VALUE "InternalName", "CoherencyLatency"
             VALUE "LegalCopyright", "MIT License"
             VALUE "OriginalFilename", "CoherencyLatency.exe"
             VALUE "ProductName", "CoherencyLatency"
-            VALUE "ProductVersion", "1.2.0.0"
+            VALUE "ProductVersion", "1.1.1216"
         END
     END
     BLOCK "VarFileInfo"

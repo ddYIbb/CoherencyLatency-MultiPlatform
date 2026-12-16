@@ -998,7 +998,7 @@ void RefreshDerivedText() {
     }
     g_infoLines.push_back(Fmt(
         L"测量对象：%s 共 %d 个逻辑线程%s", SlotList(n).c_str(), n,
-        smt ? L"；同核两个线程之间的延迟通常约 30 ns"
+        smt ? L"；同核两个线程之间的延迟通常约 25 ns（22–28 ns）"
             : L"；跨核线程延迟通常在 30–120 ns"));
     g_infoLines.push_back(
         Fmt(L"固定参数：%d 个逻辑线程 · 1,000,000 次 · 3 轮 · Bounce", n));
@@ -1142,7 +1142,7 @@ int CountTextLines(HFONT font, const std::wstring& text, float maxWidth) {
 // ---------------------------------------------------------------------------
 constexpr wchar_t kTitleText[] = L"CoherencyLatency";
 constexpr wchar_t kSubtitleText[] = L"缓存一致性延迟测试 · Windows 桌面版";
-constexpr wchar_t kVersionText[] = L"1.0";
+constexpr wchar_t kVersionText[] = L"1.1.1216";
 constexpr wchar_t kDeviceTitleText[] = L"设备信息";
 constexpr wchar_t kStartText[] = L"开始测试";
 constexpr wchar_t kStopText[] = L"停止";
@@ -2568,10 +2568,10 @@ std::wstring ResolveResultDir() {
 
 void BuildFooterText() {
     if (g_app.resultDir.empty()) {
-        g_app.footerText = L"CoherencyLatency 1.0";
+        g_app.footerText = L"CoherencyLatency 1.1.1216";
         return;
     }
-    g_app.footerText = Fmt(L"CoherencyLatency 1.0 · 结果自动保存到 %s",
+    g_app.footerText = Fmt(L"CoherencyLatency 1.1.1216 · 结果自动保存到 %s",
                            g_app.resultDir.c_str());
 }
 
@@ -3808,7 +3808,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
         winX = work.left;
     }
 
-    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kMainClass, L"CoherencyLatency 1.0",
+    HWND hwnd = CreateWindowExW(WS_EX_APPWINDOW, kMainClass, L"CoherencyLatency 1.1.1216",
                                 kMainStyle, winX, winY, std::max(winW, Pxi(kMinW)),
                                 std::max(winH, Pxi(kMinH)), nullptr, nullptr, instance,
                                 nullptr);
