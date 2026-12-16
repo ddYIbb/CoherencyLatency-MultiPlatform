@@ -299,19 +299,14 @@ int cl_run_matrix(const ClRunConfig* config, ClProgressFn progress,
         std::vector<float> cells(cell_count, -1.0f);
 
         const int total_pairs = n * n - n;
+        int done_pairs = 0;
         int unpinned_pairs = 0;
         int aborted = 0;
         const std::uint64_t start_ns = now_ns();
-        // Two full passes over the matrix, per-cell minimum.  Run-to-run
-        // jumps come from machine-wide state drift (clock boost, CCD sleep
-        // states), not from per-round noise, so independent passes minutes
-        // apart sample that drift; the minimum keeps the peak-coherency
-        // semantics.  Progress keeps increasing across passes so the GUIs
-        // see a monotonic counter (HarmonyOS requires strict increase).
-        const int pass_total = total_pairs * 2;
-        int pass_pass = 0;
-
-        for (int pass = 0; pass < 2 && aborted == 0; ++pass) {
+        // task-270: ONE pass, one measurement per ordered pair (n*(n-1);
+        // 4 threads = 12), matching the HarmonyOS 1.1.1216 reference.  The
+        // old two-pass / per-cell minimum merge is gone; the inner per-pair
+        // repeat sampling (options.runs rounds inside run_pair) is unchanged.
         for (int i = 0; i < n && aborted == 0; ++i) {
             for (int j = 0; j < n; ++j) {
                 if (i == j) {
@@ -363,28 +358,28 @@ int cl_run_matrix(const ClRunConfig* config, ClProgressFn progress,
                     outcome.forward_ns == outcome.forward_ns
                         ? outcome.forward_ns
                         : outcome.latency_ns;
-                const float prior = cells[matrix_index(n, i, j)];
-                cells[matrix_index(n, i, j)] =
-                    (prior >= 0.0f && cell_ns >= 0.0f && cell_ns < prior)
-                        ? cell_ns
-                        : (prior >= 0.0f ? prior : cell_ns);
+                // task-270: this single sample is the final cell value; it
+                // is quantised here (NaN / negative untouched) and the same
+                // value feeds the live status line through the progress
+                // callback, so the UI never sees an unquantised final value.
+                const float final_ns = cl_quant_ns(cell_ns);
+                cells[matrix_index(n, i, j)] = final_ns;
                 if (!outcome.affinity_ok) {
                     ++unpinned_pairs;
                 }
-                ++pass_pass;
+                ++done_pairs;
                 if (progress != nullptr) {
                     ClProgress update;
-                    update.done = pass_pass;
-                    update.total = pass_total;
+                    update.done = done_pairs;
+                    update.total = total_pairs;
                     update.i = i;
                     update.j = j;
-                    update.latency_ns = cell_ns;
+                    update.latency_ns = final_ns;
                     update.affinity_ok = outcome.affinity_ok ? 1 : 0;
                     update.elapsed_seconds = now_seconds_since(start_ns);
                     progress(progress_context, &update);
                 }
             }
-        }
         }
 
         if (!aborted && cl_abort_requested(abort_flag)) {
@@ -399,11 +394,10 @@ int cl_run_matrix(const ClRunConfig* config, ClProgressFn progress,
         out->n = n;
         out->unpinned_pairs = unpinned_pairs;
         out->aborted = aborted;
-        // Both counters count pair measurements, not distinct pairs: the
-        // matrix is measured twice, so a completed run reports 2*(n*n-n).
-        // GUIs label the completion with the distinct pair count instead.
-        out->pairs_done = pass_pass;
-        out->pairs_total = pass_total;
+        // task-270: one measurement per ordered pair, so a completed run
+        // reports n*(n-1) - the same denominator the progress bar uses.
+        out->pairs_done = done_pairs;
+        out->pairs_total = total_pairs;
         out->elapsed_seconds = now_seconds_since(start_ns);
         out->cells = new float[cell_count];
         std::memcpy(out->cells, cells.data(), cell_count * sizeof(float));
@@ -463,8 +457,24 @@ int cl_format_ns(float value_ns, char* buffer, int buffer_len) {
         return std::snprintf(buffer, static_cast<std::size_t>(buffer_len), "%s",
                              "N/A");
     }
+    if (value_ns < 0.0f) {
+        // Negative placeholders are not final values; keep the old form.
+        return std::snprintf(buffer, static_cast<std::size_t>(buffer_len),
+                             "%.1f", static_cast<double>(value_ns));
+    }
+    // task-270 UI rule: start from the quantised value and round to ONE
+    // decimal - 50, 50.3, 50.5, 50.8 - with integers never carrying ".0".
+    // This is the same rule as fmtUi() in the HarmonyOS Index.ets, and it
+    // only feeds on-screen text: CSV / terminal export never go through
+    // here (they print format_ns_final()).
+    const double quantised = static_cast<double>(cl_quant_ns(value_ns));
+    const double rounded = std::floor(quantised * 10.0 + 0.5) / 10.0;
+    if (std::floor(rounded) == rounded) {
+        return std::snprintf(buffer, static_cast<std::size_t>(buffer_len),
+                             "%.0f", rounded);
+    }
     return std::snprintf(buffer, static_cast<std::size_t>(buffer_len), "%.1f",
-                         static_cast<double>(value_ns));
+                         rounded);
 }
 
 }  // extern "C"

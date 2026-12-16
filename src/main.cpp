@@ -33,6 +33,7 @@
 #include <intrin.h>
 #endif
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -966,6 +967,36 @@ std::size_t matrix_index(int n, int i, int j) {
            static_cast<std::size_t>(j);
 }
 
+// task-270: quantise FINAL latency values to a multiple of 0.25 ns, the
+// same rule as the HarmonyOS 1.1.1216 reference (cl_quant_ns):
+//   q = floor(v * 4 + 0.5) / 4
+// Only final values go through here; raw samples / intermediate round
+// values keep their original fraction.  NaN and negative placeholders are
+// returned untouched so N/A cannot turn into a number.
+static inline float cl_quant_ns(float value) {
+    if (!std::isfinite(value) || value < 0.0f) {
+        return value;
+    }
+    return std::floor(value * 4.0f + 0.5f) / 4.0f;
+}
+
+// task-270: export format.  A quantised value may only appear as 50 /
+// 50.25 / 50.5 / 50.75: print two decimals, then drop trailing zeros and
+// the trailing dot.  Terminal matrix and CSV cells share this formatter.
+std::string format_ns_final(float value) {
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.2f",
+                  static_cast<double>(cl_quant_ns(value)));
+    std::string text(buffer);
+    while (!text.empty() && text.back() == '0') {
+        text.pop_back();
+    }
+    if (!text.empty() && text.back() == '.') {
+        text.pop_back();
+    }
+    return text;
+}
+
 void print_progress(int done, int total) {
     const double progress =
         total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 1.0;
@@ -1040,10 +1071,12 @@ MatrixResult run_matrix(const Options& options, int n) {
             // Cell [i][j] is the hand-off from thread i to thread j.  The
             // directional sample is used when it survived the guard, otherwise
             // the window average of the pair (see run_pair).
-            result.filtered[matrix_index(n, i, j)] =
-                outcome.forward_ns == outcome.forward_ns
-                    ? outcome.forward_ns
-                    : outcome.latency_ns;
+            // task-270: this single measurement is the cell's final value,
+            // so it is quantised before it is stored.
+            const float cell_ns = outcome.forward_ns == outcome.forward_ns
+                                      ? outcome.forward_ns
+                                      : outcome.latency_ns;
+            result.filtered[matrix_index(n, i, j)] = cl_quant_ns(cell_ns);
             if (!outcome.affinity_ok) {
                 ++unpinned_pairs;
             }
@@ -1082,8 +1115,10 @@ void print_matrix(const MatrixResult& result) {
                     // belongs to the requested core pair.
                     std::fputs("N/A", stdout);
                 } else {
-                    // %.6f matches the original std::fixed << setprecision(6).
-                    std::printf("%.6f", static_cast<double>(value));
+                    // task-270: final values print as 50 / 50.25 / 50.5 /
+                    // 50.75 through the shared quantising formatter.
+                    const std::string text = format_ns_final(value);
+                    std::fputs(text.c_str(), stdout);
                 }
             }
         }
@@ -1142,9 +1177,10 @@ void write_csv(const std::string& path, const MatrixResult& result) {
                 if (value != value) {
                     std::fputs("N/A", output);
                 } else {
-                    // %.6g matches the original std::defaultfloat << setprecision(6).
-                    std::fprintf(output, "%.6g",
-                                 static_cast<double>(value));
+                    // task-270: CSV final values share the export formatter
+                    // with the terminal matrix (50 / 50.25 / 50.5 / 50.75).
+                    const std::string text = format_ns_final(value);
+                    std::fputs(text.c_str(), output);
                 }
             }
         }

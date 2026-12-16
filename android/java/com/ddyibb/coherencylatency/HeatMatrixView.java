@@ -240,7 +240,7 @@ final class HeatMatrixView extends View {
                         textColor = tertiaryColor;
                     } else {
                         fill = flat ? HEAT_GREEN : heatColor(value, minimum, maximum);
-                        text = formatTenths(value);
+                        text = formatLatencyUi(value);
                         textColor = 0xFFFFFFFF;
                     }
                 }
@@ -295,18 +295,23 @@ final class HeatMatrixView extends View {
                         + (android.graphics.Color.blue(to) - android.graphics.Color.blue(from)) * k);
     }
 
-    /** One-decimal text without allocating a formatter per cell. */
-    private static String formatTenths(double value) {
+    /**
+     * task-28: UI display of a final latency value.  Quantise to 0.25 ns first
+     * (same definition as HarmonyOS cl_quant_ns / fmtUi), then round to one
+     * decimal; an integer carries no ".0":
+     * 50 -> "50", 50.25 -> "50.3", 50.5 -> "50.5", 50.75 -> "50.8".
+     * Without allocating a formatter per cell.
+     */
+    private static String formatLatencyUi(double value) {
         StringBuilder builder = new StringBuilder(8);
-        boolean negative = value < 0d;
-        if (negative) {
-            value = -value;
+        double quantized = value < 0d
+                ? value : Math.floor(value * 4d + 0.5d) / 4d;
+        long tenths = Math.round(quantized * 10d);
+        builder.append(tenths / 10L);
+        long fraction = Math.abs(tenths % 10L);
+        if (fraction != 0L) {
+            builder.append('.').append(fraction);
         }
-        long tenths = Math.round(value * 10d);
-        if (negative) {
-            builder.append('-');
-        }
-        builder.append(tenths / 10L).append('.').append(tenths % 10L);
         return builder.toString();
     }
 }

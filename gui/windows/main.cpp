@@ -1024,10 +1024,10 @@ std::wstring BuildStatusText() {
             return Fmt(L"测量中 0/%d 次 · 用时 %.1f s", g_app.pairsTotal,
                        g_app.elapsed);
         case Phase::Finished:
-            return Fmt(L"完成 · %d 个线程对（每对 2 遍）· 用时 %.1f s",
+            return Fmt(L"完成 · %d 个线程对（每对 1 遍）· 用时 %.1f s",
                        g_app.threads * (g_app.threads - 1), g_app.elapsed);
         case Phase::Stopped:
-            return Fmt(L"已停止 · 已完成 %d/%d 次测量（每对 2 遍）· 用时 %.1f s",
+            return Fmt(L"已停止 · 已完成 %d/%d 次测量（每对 1 遍）· 用时 %.1f s",
                        g_app.pairsDone, g_app.pairsTotal, g_app.elapsed);
         case Phase::Failed:
             return Fmt(L"出错：%s", g_app.errorText.c_str());
@@ -1101,9 +1101,14 @@ std::wstring BuildStatsText() {
     if (!stats.valid) {
         return L"平均 – · 最小 – · 最大 – ns";
     }
-    return Fmt(L"平均 %.1f · 最小 %.1f · 最大 %.1f ns", stats.avg,
-               static_cast<double>(stats.minimum),
-               static_cast<double>(stats.maximum));
+    // task-270: average / minimum / maximum are final results too.  They go
+    // through NsText(), i.e. quantise to 0.25 ns and then the UI one-decimal
+    // rule (50, 50.3, 50.5, 50.8; integers never carry ".0").
+    const std::wstring avg = NsText(static_cast<float>(stats.avg));
+    const std::wstring minimum = NsText(stats.minimum);
+    const std::wstring maximum = NsText(stats.maximum);
+    return Fmt(L"平均 %s · 最小 %s · 最大 %s ns", avg.c_str(),
+               minimum.c_str(), maximum.c_str());
 }
 
 float ProgressFraction() {
@@ -2438,9 +2443,10 @@ void PaintMatrix(HDC hdc, const RECT& dirty) {
                                    x, y, cell, cell);  // failed pair: red cell
                     continue;
                 }
-                wchar_t text[32] = {};
-                swprintf_s(text, L"%.1f", static_cast<double>(value));
-                DrawTextCenter(hdc, text, gm.cellFont, g_palette.onAccent, x, y, cell, cell);
+                // task-270: final cell values use the UI rule via NsText
+                // (quantised to 0.25 ns, shown with one decimal, no ".0").
+                DrawTextCenter(hdc, NsText(value), gm.cellFont,
+                               g_palette.onAccent, x, y, cell, cell);
             }
         }
         RestoreDC(hdc, -1);
@@ -2660,8 +2666,9 @@ void ProgressCallback(void* context, const ClProgress* progress) {
     }
 }
 
-// Copy the measured matrix into the UI, averaging (i,j) with (j,i).  When the
-// run was stopped early, a pair measured in only one direction is mirrored.
+// task-270: copy the measured matrix into the UI.  The engine already stores
+// the single final (quantised) value of each ordered pair, so nothing is
+// averaged, mirrored or min-merged here; a stopped run keeps its N/A cells.
 void FinalizeRun(ClResult* result) {
     const int n = result->n;
     if (n <= 0 || result->cells == nullptr) {

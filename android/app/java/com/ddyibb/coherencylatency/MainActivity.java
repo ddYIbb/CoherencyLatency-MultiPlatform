@@ -134,7 +134,7 @@ public class MainActivity extends Activity {
     private boolean running = false;
     private int donePairs = 0;
     private int totalPairs = 0;
-    /** Distinct thread pairs; donePairs/totalPairs count measurements (two passes). */
+    /** Distinct ordered thread pairs; donePairs/totalPairs count measurements (one round, one pass). */
     private int pairCount = 0;
     private long startMillis = 0;
     private String lastCsv = null;
@@ -170,7 +170,7 @@ public class MainActivity extends Activity {
                 statusBuilder.append(" N/A（无法绑核）");
             } else {
                 statusBuilder.append(' ');
-                appendTenths(statusBuilder, latencyNs);
+                appendLatencyUi(statusBuilder, latencyNs);
                 statusBuilder.append(" ns · 用时 ");
                 appendTenths(statusBuilder, elapsedSeconds());
                 statusBuilder.append(" s");
@@ -684,11 +684,11 @@ public class MainActivity extends Activity {
             final int naPairs = countNaPairs();
             if (naPairs > 0) {
                 statusText.setText(String.format(Locale.US,
-                        "完成 · %d 个核心对（每对 2 遍）· %d 个 N/A（无法绑核） · 用时 %.2f s",
+                        "完成 · %d 个线程对 · %d 个 N/A（无法绑核） · 用时 %.2f s",
                         pairCount, naPairs, elapsedMs / 1000.0));
             } else {
                 statusText.setText(String.format(Locale.US,
-                        "完成 · %d 个核心对（每对 2 遍）· 用时 %.2f s",
+                        "完成 · %d 个线程对 · 用时 %.2f s",
                         pairCount, elapsedMs / 1000.0));
             }
 
@@ -705,11 +705,11 @@ public class MainActivity extends Activity {
             final int naPairs = countNaPairs();
             if (naPairs > 0) {
                 statusText.setText(String.format(Locale.US,
-                        "已停止 · 已完成 %d/%d 次测量（每对 2 遍）· %d 个 N/A",
+                        "已停止 · 已完成 %d/%d 次测量 · %d 个 N/A",
                         donePairs, totalPairs, naPairs));
             } else {
                 statusText.setText(String.format(Locale.US,
-                        "已停止 · 已完成 %d/%d 次测量（每对 2 遍）", donePairs, totalPairs));
+                        "已停止 · 已完成 %d/%d 次测量", donePairs, totalPairs));
             }
             setSavedMessage(null);
         } else {
@@ -791,6 +791,13 @@ public class MainActivity extends Activity {
         }
         naPairs = naCount;
         final boolean flat = !(max - min >= 1e-6f);
+        // task-28: min / max are summary statistics of the quantised final
+        // cells, so they are quantised like HarmonyOS refreshStats() before
+        // they feed the heat ramp (they are not shown as numbers).
+        if (min <= max) {
+            min = (float) quantizeNs(min);
+            max = (float) quantizeNs(max);
+        }
         matrixView.setData(live, n, min, max, flat);
         updateMatrixNote();
     }
@@ -874,6 +881,34 @@ public class MainActivity extends Activity {
             builder.append('-');
         }
         builder.append(tenths / 10L).append('.').append(tenths % 10L);
+    }
+
+    /** task-28: final latency value is quantised to 0.25 ns (HarmonyOS cl_quant_ns). */
+    private static double quantizeNs(double value) {
+        if (value != value || value < 0d) {
+            return value;
+        }
+        return Math.floor(value * 4d + 0.5d) / 4d;
+    }
+
+    /**
+     * task-28: UI display of a latency value.  Quantise to 0.25 ns first, then
+     * round to one decimal: 50 -> "50", 50.25 -> "50.3", 50.5 -> "50.5",
+     * 50.75 -> "50.8".  Integers carry no ".0".  CSV export does not use this:
+     * it is produced by the native format_ns_final() and passed through.
+     */
+    private static void appendLatencyUi(StringBuilder builder, double value) {
+        if (value != value) {
+            builder.append("N/A");
+            return;
+        }
+        double quantized = quantizeNs(value);
+        long tenths = Math.round(quantized * 10d);
+        builder.append(tenths / 10L);
+        long fraction = Math.abs(tenths % 10L);
+        if (fraction != 0L) {
+            builder.append('.').append(fraction);
+        }
     }
 
     private String doneSummary() {

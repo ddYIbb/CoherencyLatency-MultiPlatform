@@ -1750,18 +1750,19 @@ static CGFloat CLCellFontSize(NSString* text, CGFloat cellWidth, CGFloat base) {
         }
         case CLStatusDone:
             add(@"完成 · ", ui);
-            // _model.total counts pair measurements (two passes over the
-            // matrix), not distinct pairs; the line names the thread pairs.
+            // task-270: one pass, one measurement per ordered pair, so
+            // _model.total == n*(n-1) == the number of thread pairs named
+            // here (4 threads = 12).
             add([NSString stringWithFormat:@"%d",
                                           _model.n * (_model.n - 1)],
                 digits);
-            add(@" 个线程对（每对 2 遍）· 用时 ", ui);
+            add(@" 个线程对（每对 1 遍）· 用时 ", ui);
             add([NSString stringWithFormat:@"%.1f s", _model.elapsed], digits);
             break;
         case CLStatusStopped:
             add(@"已停止 · 已完成 ", ui);
             add([NSString stringWithFormat:@"%d/%d", _model.done, _model.total], digits);
-            add(@" 次测量（每对 2 遍）· 用时 ", ui);
+            add(@" 次测量（每对 1 遍）· 用时 ", ui);
             add([NSString stringWithFormat:@"%.1f s", _model.elapsed], digits);
             break;
         case CLStatusFailed:

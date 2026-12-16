@@ -107,8 +107,11 @@ CL_API int cl_default_csv_name(char* buffer, int buffer_len);
 CL_API int cl_write_csv(const ClResult* result, const char* path,
                         char* error_out, int error_len);
 
-/* "%.1f" style formatting helpers shared by both front ends.  NaN becomes
-   "N/A".  Returns the number of characters written (excluding the NUL). */
+/* task-270 UI display helper shared by both front ends: a finite final value
+   is quantised to 0.25 ns and then rounded to ONE decimal (50 / 50.3 / 50.5
+   / 50.8, integers never carry ".0"); NaN becomes "N/A".  Export paths
+   (cl_write_csv / the CLI) do not use this - they print format_ns_final()
+   (50 / 50.25 / 50.5 / 50.75).  Returns the characters written (no NUL). */
 CL_API int cl_format_ns(float value_ns, char* buffer, int buffer_len);
 
 #ifdef __cplusplus

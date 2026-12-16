@@ -1464,6 +1464,35 @@ std::size_t matrix_index(int n, int i, int j) {
            static_cast<std::size_t>(j);
 }
 
+// task-28: a final latency value is quantised to 0.25 ns,
+// floor(v*4 + 0.5)/4 -- the same definition as HarmonyOS cl_quant_ns().
+// NaN and the negative "not available" placeholder pass through untouched so
+// N/A cannot turn into a number.  Raw samples and intermediate estimator
+// values never go through here.
+float cl_quant_ns(float value) {
+    if (!std::isfinite(value) || value < 0.0f) {
+        return value;
+    }
+    return std::floor(value * 4.0f + 0.5f) / 4.0f;
+}
+
+// task-28: export format.  A final value can only appear as 50 / 50.25 / 50.5
+// / 50.75: print two decimals, then drop trailing zeros and the trailing dot.
+// The printed matrix and the CSV share this one formatter.
+std::string format_ns_final(float value) {
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.2f",
+                  static_cast<double>(cl_quant_ns(value)));
+    std::string text(buffer);
+    while (!text.empty() && text.back() == '0') {
+        text.pop_back();
+    }
+    if (!text.empty() && text.back() == '.') {
+        text.pop_back();
+    }
+    return text;
+}
+
 void print_progress(int done, int total) {
     const double progress =
         total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 1.0;
@@ -1514,16 +1543,15 @@ MatrixResult run_matrix(const Options& options, int n, const CpuInfo& cpu) {
     const bool owned_mode = options.mode == Mode::Owned;
     const int total_pairs = n * n - n;
     int unpinned_pairs = 0;
-    // Two full passes over the matrix, per-cell minimum.  Run-to-run jumps
-    // come from machine-wide state drift (clock boost, cluster idle states),
-    // not from per-round noise, so independent passes minutes apart sample
-    // that drift; the minimum keeps the peak-coherency semantics.
-    const int pass_total = total_pairs * 2;
+    // task-28: ONE pass over the matrix.  Every ordered pair (i, j) is
+    // measured exactly once, so a round is n*(n-1) measurements (4 threads:
+    // 12, not 24).  The old second pass and the per-cell minimum are gone;
+    // the inner per-pair repetition (options.runs) is unchanged.
+    const int pass_total = total_pairs;
     int pass_pass = 0;
     if (options.progress) {
         print_progress(0, pass_total);
     }
-    for (int pass = 0; pass < 2; ++pass) {
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
             if (i == j) {
@@ -1549,11 +1577,10 @@ MatrixResult run_matrix(const Options& options, int n, const CpuInfo& cpu) {
             const float cell_ns = outcome.forward_ns == outcome.forward_ns
                                       ? outcome.forward_ns
                                       : outcome.latency_ns;
-            const float prior = result.filtered[matrix_index(n, i, j)];
-            result.filtered[matrix_index(n, i, j)] =
-                (prior >= 0.0f && cell_ns >= 0.0f && cell_ns < prior)
-                    ? cell_ns
-                    : (prior >= 0.0f ? prior : cell_ns);
+            // task-28: the cell holds a final value, so it is quantised at
+            // the moment it is produced; print_matrix() and write_csv() both
+            // read this array and cannot disagree.  Raw pair samples stay raw.
+            result.filtered[matrix_index(n, i, j)] = cl_quant_ns(cell_ns);
             if (!outcome.affinity_ok) {
                 ++unpinned_pairs;
             }
@@ -1561,7 +1588,6 @@ MatrixResult run_matrix(const Options& options, int n, const CpuInfo& cpu) {
                 print_progress(++pass_pass, pass_total);
             }
         }
-    }
     }
 
     if (options.progress) {
@@ -1590,8 +1616,9 @@ void print_matrix(const MatrixResult& result) {
                 if (value != value || value < 0.0f) {
                     std::fputs("N/A", stdout);
                 } else {
-                    // %.6f matches the original std::fixed << setprecision(6).
-                    std::printf("%.6f", static_cast<double>(value));
+                    // task-28: quantised export form: 50 / 50.25 / 50.5 /
+                    // 50.75.
+                    std::fputs(format_ns_final(value).c_str(), stdout);
                 }
             }
         }
@@ -1664,9 +1691,8 @@ void write_csv(const std::string& path, const MatrixResult& result) {
                 if (value != value || value < 0.0f) {
                     std::fputs("N/A", output);
                 } else {
-                    // %.6g matches the original std::defaultfloat
-                    // << setprecision(6).
-                    std::fprintf(output, "%.6g", static_cast<double>(value));
+                    // task-28: same export formatter as the printed matrix.
+                    std::fputs(format_ns_final(value).c_str(), output);
                 }
             }
         }

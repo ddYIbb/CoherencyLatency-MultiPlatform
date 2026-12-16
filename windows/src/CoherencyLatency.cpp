@@ -1441,6 +1441,37 @@ std::size_t matrix_index(int n, int i, int j) {
            static_cast<std::size_t>(j);
 }
 
+// task-270: quantise every FINAL latency value to a multiple of 0.25 ns,
+// the same rule as the HarmonyOS 1.1.1216 reference (cl_quant_ns):
+//   q = floor(v * 4 + 0.5) / 4
+// It applies to final values only (matrix cells, the live latest value the
+// status line shows, the terminal matrix, the CSV export).  Raw samples and
+// intermediate round values keep their original fraction.  NaN / negative
+// placeholders are returned untouched so N/A cannot turn into a number.
+static inline float cl_quant_ns(float value) {
+    if (!std::isfinite(value) || value < 0.0f) {
+        return value;
+    }
+    return std::floor(value * 4.0f + 0.5f) / 4.0f;
+}
+
+// task-270: export format.  A quantised value may only appear as 50 /
+// 50.25 / 50.5 / 50.75: print two decimals, then drop trailing zeros and
+// the trailing dot.  Terminal matrix and CSV cells share this one formatter.
+std::string format_ns_final(float value) {
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.2f",
+                  static_cast<double>(cl_quant_ns(value)));
+    std::string text(buffer);
+    while (!text.empty() && text.back() == '0') {
+        text.pop_back();
+    }
+    if (!text.empty() && text.back() == '.') {
+        text.pop_back();
+    }
+    return text;
+}
+
 void print_progress(int done, int total) {
     const double progress =
         total > 0 ? static_cast<double>(done) / static_cast<double>(total) : 1.0;
@@ -1473,13 +1504,13 @@ MatrixResult run_matrix(const Options& options, int n) {
     // keeps the bar alive without changing what is measured.
     const bool owned_mode = options.mode == Mode::Owned;
     const int total_pairs = n * n - n;
+    int done_pairs = 0;
     int unpinned_pairs = 0;
-    // Two full passes over the matrix, per-cell minimum.  Run-to-run jumps
-    // come from machine-wide state drift (clock boost, CCD sleep states),
-    // not from per-round noise, so independent passes minutes apart sample
-    // that drift; the minimum keeps the peak-coherency semantics.
-    const int pass_total = total_pairs * 2;
-    int pass_pass = 0;
+    // task-270: ONE pass over the matrix, one measurement per ordered pair
+    // (n*(n-1) in total; 4 threads = 12).  The old two-pass / per-cell
+    // minimum merge was removed to match HarmonyOS 1.1.1216.  The inner
+    // per-pair repeat sampling (options.runs rounds inside run_pair) is
+    // unchanged.
     // macOS: map each slot to the QoS band of its core tier so the matrix
     // shows a legible P/M/E structure (see configure_current_thread).
     // On other platforms slot_qos stays -1 (no QoS hint); the QOS_CLASS_*
@@ -1513,9 +1544,8 @@ MatrixResult run_matrix(const Options& options, int n) {
     }
 #endif
     if (options.progress) {
-        print_progress(0, pass_total);
+        print_progress(0, total_pairs);
     }
-    for (int pass = 0; pass < 2; ++pass) {
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j < n; ++j) {
             if (i == j) {
@@ -1530,19 +1560,16 @@ MatrixResult run_matrix(const Options& options, int n) {
             const float cell_ns = outcome.forward_ns == outcome.forward_ns
                     ? outcome.forward_ns
                     : outcome.latency_ns;
-            const float prior = result.filtered[matrix_index(n, i, j)];
-            result.filtered[matrix_index(n, i, j)] =
-                (prior >= 0.0f && cell_ns >= 0.0f && cell_ns < prior)
-                    ? cell_ns
-                    : (prior >= 0.0f ? prior : cell_ns);
+            // task-270: this single sample IS the cell's final value, so it
+            // is quantised before it is stored (NaN / negative untouched).
+            result.filtered[matrix_index(n, i, j)] = cl_quant_ns(cell_ns);
             if (!outcome.affinity_ok) {
                 ++unpinned_pairs;
             }
             if (options.progress) {
-                print_progress(++pass_pass, pass_total);
+                print_progress(++done_pairs, total_pairs);
             }
         }
-    }
     }
 
     if (options.progress) {
@@ -1574,8 +1601,10 @@ void print_matrix(const MatrixResult& result) {
                     // (stopped early): no number belongs to that cell.
                     std::fputs("N/A", stdout);
                 } else {
-                    // %.6f matches the original std::fixed << setprecision(6).
-                    std::printf("%.6f", static_cast<double>(value));
+                    // task-270: final values print as 50 / 50.25 / 50.5 /
+                    // 50.75 through the shared quantising formatter.
+                    const std::string text = format_ns_final(value);
+                    std::fputs(text.c_str(), stdout);
                 }
             }
         }
@@ -1634,9 +1663,11 @@ void write_csv(const std::string& path, const MatrixResult& result) {
                 if (value != value || value < 0.0f) {
                     std::fputs("N/A", output);
                 } else {
-                    // %.6g matches the original std::defaultfloat << setprecision(6).
-                    std::fprintf(output, "%.6g",
-                                 static_cast<double>(value));
+                    // task-270: CSV final values use the same export
+                    // formatter as the terminal matrix (50 / 50.25 / 50.5 /
+                    // 50.75); x and N/A are unchanged.
+                    const std::string text = format_ns_final(value);
+                    std::fputs(text.c_str(), output);
                 }
             }
         }

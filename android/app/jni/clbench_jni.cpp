@@ -1102,6 +1102,34 @@ std::string device_info() {
 // CSV
 // ---------------------------------------------------------------------------
 
+// task-28: final latency values are quantised to 0.25 ns,
+// floor(v*4 + 0.5)/4 -- the same definition as HarmonyOS cl_quant_ns().
+// NaN and the negative "not available" placeholder pass through untouched so
+// N/A cannot turn into a number.  Raw samples and intermediate estimators
+// never go through here.
+float cl_quant_ns(float value) {
+    if (!std::isfinite(value) || value < 0.0f) {
+        return value;
+    }
+    return std::floor(value * 4.0f + 0.5f) / 4.0f;
+}
+
+// task-28: export format.  A final value can only appear as 50 / 50.25 / 50.5
+// / 50.75: print two decimals, then drop trailing zeros and the trailing dot.
+std::string format_ns_final(float value) {
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.2f",
+                  static_cast<double>(cl_quant_ns(value)));
+    std::string text(buffer);
+    while (!text.empty() && text.back() == '0') {
+        text.pop_back();
+    }
+    if (!text.empty() && text.back() == '.') {
+        text.pop_back();
+    }
+    return text;
+}
+
 std::string build_csv(const std::vector<float>& matrix, int n) {
     std::string output;
     output.reserve(static_cast<std::size_t>(n) * (n * 12 + 8) + 16);
@@ -1134,9 +1162,9 @@ std::string build_csv(const std::vector<float>& matrix, int n) {
                 if (std::isnan(value)) {
                     output += "N/A";
                 } else {
-                    std::snprintf(buffer, sizeof(buffer), "%.6g",
-                                  static_cast<double>(value));
-                    output += buffer;
+                    // task-28: quantised export form: 50 / 50.25 / 50.5 /
+                    // 50.75.
+                    output += format_ns_final(value);
                 }
             }
         }
@@ -1233,17 +1261,16 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
         }
     }
 
-    // -1.0f marks "not measured yet" so the two-pass minimum can tell a
-    // fresh cell from a real 0; the diagonal is restored to 0.0f at the end.
+    // -1.0f marks "not measured yet" so a fresh cell can be told from a real
+    // 0; the diagonal is restored to 0.0f at the end.
     std::vector<float> matrix(static_cast<std::size_t>(n) * n, -1.0f);
     bool aborted = false;
-    // Two full passes over the matrix, per-cell minimum.  Run-to-run jumps
-    // come from machine-wide state drift (clock boost, cluster idle states),
-    // not from per-round noise, so independent passes minutes apart sample
-    // that drift; the minimum keeps the peak-coherency semantics.  Progress
-    // keeps increasing across passes so the Java layer sees a monotonic
-    // counter.
-    const int pass_total = total_pairs * 2;
+    // task-28: ONE pass over the matrix.  Every ordered pair (row, column) is
+    // measured exactly once, so a round is n*(n-1) measurements (4 threads:
+    // 12, not 24).  The old second pass and the per-cell minimum are gone;
+    // the inner per-pair repetition (runs) is unchanged.  Progress increases
+    // by one per ordered pair and never exceeds pass_total.
+    const int pass_total = total_pairs;
     int pass_pass = 0;
 
     // Physical-core key per logical CPU (-1 when the kernel does not expose
@@ -1257,7 +1284,6 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
     }
 
     try {
-        for (int pass = 0; pass < 2 && !aborted; ++pass) {
         for (int row = 0; row < n && !aborted; ++row) {
             for (int column = 0; column < n; ++column) {
                 if (row == column) {
@@ -1299,28 +1325,25 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
                 // as N/A.  Cell [row][column] is the hand-off from thread row
                 // to thread column: the directional sample is used when it
                 // survived the guard in run_pair.
-                const float value = (!pair.failed && pair.affinity_ok)
-                                        ? (pair.forward_ns == pair.forward_ns
-                                               ? pair.forward_ns
-                                               : pair.latency_ns)
-                                        : std::numeric_limits<float>::quiet_NaN();
-                const float prior =
-                    matrix[static_cast<std::size_t>(row) * n + column];
-                matrix[static_cast<std::size_t>(row) * n + column] =
-                    (prior >= 0.0f && value >= 0.0f && value < prior)
-                        ? value
-                        : (prior >= 0.0f ? prior : value);
+                const float raw_value =
+                    (!pair.failed && pair.affinity_ok)
+                        ? (pair.forward_ns == pair.forward_ns
+                               ? pair.forward_ns
+                               : pair.latency_ns)
+                        : std::numeric_limits<float>::quiet_NaN();
+                // task-28: the cell holds a final value, so it is quantised
+                // at the moment it is produced.  The callback and the stored
+                // matrix / CSV all read this one value; raw samples stay raw.
+                const float value = cl_quant_ns(raw_value);
+                matrix[static_cast<std::size_t>(row) * n + column] = value;
                 ++pass_pass;
 
-                emit_pair(sink, row, column,
-                          matrix[static_cast<std::size_t>(row) * n + column],
-                          pass_pass, pass_total);
+                emit_pair(sink, row, column, value, pass_pass, pass_total);
                 if (sink.failed) {
                     aborted = true;
                     break;
                 }
             }
-        }
         }
     } catch (const std::exception& error) {
         store_error(error.what());
@@ -1339,7 +1362,7 @@ Java_com_ddyibb_coherencylatency_NativeBench_runMatrix(JNIEnv* env, jclass,
     // of a pair stay independent (the matrix may legitimately be asymmetric).
 
     // The diagonal is never measured; restore the neutral zero after the
-    // -1.0f "unmeasured" sentinel used to seed the two-pass minimum.
+    // -1.0f "unmeasured" sentinel.
     for (int i = 0; i < n; ++i) {
         matrix[static_cast<std::size_t>(i) * n + i] = 0.0f;
     }
